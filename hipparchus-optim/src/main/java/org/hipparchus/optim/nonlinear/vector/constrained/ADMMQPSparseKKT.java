@@ -24,6 +24,7 @@ import org.hipparchus.exception.MathIllegalArgumentException;
 import org.hipparchus.linear.ArrayRealVector;
 import org.hipparchus.linear.CompressedSparseColumnMatrix;
 import org.hipparchus.linear.DiagonalMatrix;
+import org.hipparchus.linear.RealMatrix;
 import org.hipparchus.linear.RealVector;
 import org.hipparchus.linear.SparseQuasiDefiniteLDLDecomposer;
 import org.hipparchus.linear.SparseQuasiDefiniteLDLDecomposition;
@@ -34,8 +35,8 @@ import org.hipparchus.util.FastMath;
  * <p>Uses AMD-ordered LDL with optional iterative refinement.</p>
  */
 final class ADMMQPSparseKKT {
-    /** Symmetric Hessian in full CSC storage. */
-    private final CompressedSparseColumnMatrix H;
+    /** Symmetric Hessian supplied by the objective. */
+    private final RealMatrix H;
     /** Linear objective coefficient. */
     private final RealVector q;
     /** Read-only constraint blocks, or null for an unconstrained problem. */
@@ -97,7 +98,7 @@ final class ADMMQPSparseKKT {
      * @param upper upper constraint bounds
      * @param settings initial penalty, regularization and refinement settings
      */
-    ADMMQPSparseKKT(final CompressedSparseColumnMatrix h, final ADMMQPMatrices.Constraints a,
+    ADMMQPSparseKKT(final RealMatrix h, final ADMMQPMatrices.Constraints a,
                    final RealVector linear, final RealVector lower, final RealVector upper,
                    final SparseADMMQPOption settings) {
         H = h;
@@ -194,6 +195,7 @@ final class ADMMQPSparseKKT {
      * @throws MathIllegalArgumentException if the numerical factorization fails
      */
     boolean updateIndividualPenalties(final double bound, final double factor) {
+        final int n = H.getRowDimension();
         final int m = constraintCount;
         final double[] weights = R.getDataRef();
         final double[] inverse = Rinv.getDataRef();
@@ -206,6 +208,7 @@ final class ADMMQPSparseKKT {
             if (weight != old) {
                 weights[i] = weight;
                 inverse[i] = 1.0 / weight;
+                kkt.setEntry(n + i, n + i, -inverse[i]);
                 changed = true;
             }
         }
@@ -248,9 +251,6 @@ final class ADMMQPSparseKKT {
     private void factorKkt() {
         int retries = 0;
         final int n = H.getRowDimension();
-        for (int j = 0; j < constraintCount; ++j) {
-            kkt.setEntry(n + j, n + j, -Rinv.getEntry(j, j));
-        }
         while (true) {
             try {
                 factors = decomposer.decompose(kkt);
@@ -327,7 +327,7 @@ final class ADMMQPSparseKKT {
         for (int j = 0; j < n; ++j) {
             final int column = j;
             final double xj = values[j];
-            H.forEachStoredEntry(column, (row, value) ->
+            ADMMQPMatrices.forEachInColumn(H, column, (row, value) ->
                     accumulateProduct(high, low, row, value, xj));
             accumulateProduct(high, low, column, sigma, xj);
             if (A != null) {

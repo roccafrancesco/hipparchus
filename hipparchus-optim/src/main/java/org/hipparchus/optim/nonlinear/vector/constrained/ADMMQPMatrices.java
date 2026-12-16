@@ -21,12 +21,50 @@ import org.hipparchus.linear.ArrayRealVector;
 import org.hipparchus.linear.CompressedSparseColumnMatrix;
 import org.hipparchus.linear.CompressedSparseColumnMatrix.ColumnEntryConsumer;
 import org.hipparchus.linear.CompressedSparseColumnMatrix.EntryConsumer;
+import org.hipparchus.linear.DiagonalMatrix;
+import org.hipparchus.linear.RealMatrix;
 import org.hipparchus.linear.RealVector;
 
 /** Sparse matrix assembly for quadratic programming. */
 final class ADMMQPMatrices {
     /** Utility class; not instantiable. */
     private ADMMQPMatrices() { }
+
+    /** Visit a column without copying the input matrix. CSC entries include structural zeros.
+     * @param matrix coefficient matrix
+     * @param column column to visit
+     * @param consumer coefficient visitor
+     */
+    static void forEachInColumn(final RealMatrix matrix, final int column, final ColumnEntryConsumer consumer) {
+        if (matrix instanceof CompressedSparseColumnMatrix csc) {
+            csc.forEachStoredEntry(column, consumer);
+        } else if (matrix instanceof DiagonalMatrix) {
+            consumer.accept(column, matrix.getEntry(column, column));
+        } else {
+            final int rows = matrix.getRowDimension();
+            for (int row = 0; row < rows; ++row) {
+                final double value = matrix.getEntry(row, column);
+                if (value != 0.0) {
+                    consumer.accept(row, value);
+                }
+            }
+        }
+    }
+
+    /** Visit the coefficients of a matrix in column order.
+     * @param matrix coefficient matrix
+     * @param consumer coefficient visitor
+     */
+    static void forEachEntry(final RealMatrix matrix, final EntryConsumer consumer) {
+        if (matrix instanceof CompressedSparseColumnMatrix csc) {
+            csc.forEachStoredEntry(consumer);
+            return;
+        }
+        for (int j = 0; j < matrix.getColumnDimension(); ++j) {
+            final int column = j;
+            forEachInColumn(matrix, column, (row, value) -> consumer.accept(row, column, value));
+        }
+    }
 
     /**
      * Read-only view of the effective rows of the supplied constraint blocks.
@@ -37,9 +75,9 @@ final class ADMMQPMatrices {
      * @param rowMap effective row index for each original row, or -1 for a free row
      * @param rows number of effective rows
      */
-    record Constraints(int columns, CompressedSparseColumnMatrix[] blocks, int[] rowMap, int rows) {
+    record Constraints(int columns, RealMatrix[] blocks, int[] rowMap, int rows) {
 
-        /** Check whether a single CSC block supplies all effective rows unchanged.
+        /** Check whether a single block supplies all effective rows unchanged.
          * @return true for direct access to the first block
          */
         private boolean singleBlock() {
@@ -52,13 +90,13 @@ final class ADMMQPMatrices {
          */
         void forEachStoredEntry(final int column, final ColumnEntryConsumer consumer) {
             if (singleBlock()) {
-                blocks[0].forEachStoredEntry(column, consumer);
+                forEachInColumn(blocks[0], column, consumer);
                 return;
             }
             int start = 0;
-            for (final CompressedSparseColumnMatrix block : blocks) {
+            for (final RealMatrix block : blocks) {
                 final int offset = start;
-                block.forEachStoredEntry(column, (row, value) -> {
+                forEachInColumn(block, column, (row, value) -> {
                     final int target = rowMap[offset + row];
                     if (target >= 0) {
                         consumer.accept(target, value);
@@ -76,7 +114,7 @@ final class ADMMQPMatrices {
          */
         void forEachStoredEntry(final EntryConsumer consumer) {
             if (singleBlock()) {
-                blocks[0].forEachStoredEntry(consumer);
+                forEachEntry(blocks[0], consumer);
                 return;
             }
             for (int j = 0; j < columns; ++j) {
@@ -122,7 +160,7 @@ final class ADMMQPMatrices {
      * @param negativeDiagonal diagonal of the negative inverse penalty matrix
      * @return upper triangle of the KKT matrix
      */
-    static CompressedSparseColumnMatrix kkt(final CompressedSparseColumnMatrix h,
+    static CompressedSparseColumnMatrix kkt(final RealMatrix h,
                                            final Constraints a, final int[] rowMap,
                                            final double sigma, final RealVector negativeDiagonal) {
         final int n = h.getRowDimension();
@@ -130,7 +168,7 @@ final class ADMMQPMatrices {
         final CompressedSparseColumnMatrix.Builder result = CompressedSparseColumnMatrix.builder(n + m, n + m);
         for (int j = 0; j < n; ++j) {
             final int column = j;
-            h.forEachStoredEntry(column, (row, value) -> {
+            forEachInColumn(h, column, (row, value) -> {
                 if (row < column) {
                     result.add(row, column, value);
                 }

@@ -22,6 +22,7 @@ import java.util.Arrays;
 import org.hipparchus.exception.MathIllegalArgumentException;
 import org.hipparchus.linear.ArrayRealVector;
 import org.hipparchus.linear.CompressedSparseColumnMatrix;
+import org.hipparchus.linear.RealMatrix;
 import org.hipparchus.linear.RealVector;
 import org.hipparchus.linear.SparseQuasiDefiniteLDLDecomposer;
 import org.hipparchus.linear.SparseQuasiDefiniteLDLDecomposition;
@@ -107,7 +108,7 @@ final class SparseADMMFinalPolish {
      * @param refinementIterations nonnegative number of correction solves
      * @return retained state and polishing diagnostics
      */
-    static Result polish(final CompressedSparseColumnMatrix h,
+    static Result polish(final RealMatrix h,
                          final ADMMQPMatrices.Constraints a,
                          final RealVector q, final RealVector lower, final RealVector upper,
                          final ADMMQPSolution state, final double epsAbs, final double epsRel,
@@ -203,14 +204,14 @@ final class SparseADMMFinalPolish {
 
     /**
      * Multiply by the unregularized KKT matrix on the active rows.
-     * Accumulate the two constraint products in one pass over the CSC entries.
+     * Accumulate the two constraint products in one pass over the constraint coefficients.
      * @param h Hessian
      * @param a constraint matrix
      * @param rowMap active row indices, or -1 for inactive rows
      * @param solution concatenated primal variables and active multipliers
      * @return concatenated stationarity and active constraint products
      */
-    private static RealVector activeProduct(final CompressedSparseColumnMatrix h,
+    private static RealVector activeProduct(final RealMatrix h,
                                             final ADMMQPMatrices.Constraints a,
                                             final int[] rowMap, final RealVector solution) {
         final int n = h.getRowDimension();
@@ -239,7 +240,7 @@ final class SparseADMMFinalPolish {
      * @param state primal, dual and projected variables
      * @return finite residuals, or null if a value is non-finite
      */
-    private static Residuals residuals(final CompressedSparseColumnMatrix h,
+    private static Residuals residuals(final RealMatrix h,
                                       final ADMMQPMatrices.Constraints a, final RealVector q,
                                       final RealVector lower, final RealVector upper,
                                       final ADMMQPSolution state) {

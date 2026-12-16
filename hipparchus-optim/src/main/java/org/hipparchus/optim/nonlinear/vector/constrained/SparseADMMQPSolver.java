@@ -20,7 +20,6 @@ package org.hipparchus.optim.nonlinear.vector.constrained;
 import org.hipparchus.exception.LocalizedCoreFormats;
 import org.hipparchus.exception.MathIllegalArgumentException;
 import org.hipparchus.linear.ArrayRealVector;
-import org.hipparchus.linear.CompressedSparseColumnMatrix;
 import org.hipparchus.linear.RealMatrix;
 import org.hipparchus.linear.RealVector;
 import org.hipparchus.optim.ConvergenceChecker;
@@ -35,6 +34,9 @@ import org.hipparchus.util.MathUtils;
  * <p>Uses individual penalty updates as in Verheijen, Goswami and Lazar,
  * <a href="https://arxiv.org/abs/2506.11608">SuperADMM (2025)</a>, and an
  * AMD-ordered sparse LDL factorization of the regularized KKT system.</p>
+ * <p>The solver reads the {@link RealMatrix} and {@link RealVector} data of the
+ * objective and linear constraints directly. Only the KKT system requires
+ * compressed sparse column storage. Keep the inputs unchanged during a solve.</p>
  * <p>Constraints are optional. If a constraint type occurs more than once,
  * its last block is used. Convergence requires both primal and dual residual
  * tolerances. Polishing and hot starts are configured through
@@ -79,7 +81,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param lower lower constraint bounds
      * @param upper upper constraint bounds
      */
-    private record Problem(CompressedSparseColumnMatrix h, ADMMQPMatrices.Constraints a,
+    private record Problem(RealMatrix h, ADMMQPMatrices.Constraints a,
                            RealVector q, RealVector lower, RealVector upper) { }
 
     /**
@@ -91,7 +93,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param signChangeCount number of leading rows (equalities and lower inequalities)
      *                        whose multipliers are negated on return
      */
-    private record Blocks(CompressedSparseColumnMatrix[] matrices, RealVector[] lowers, RealVector[] uppers,
+    private record Blocks(RealMatrix[] matrices, RealVector[] lowers, RealVector[] uppers,
                           int signChangeCount) {
 
         /** Store a linear constraint after checking its dimensions.
@@ -104,9 +106,8 @@ public class SparseADMMQPSolver extends QPOptimizer {
             MathUtils.checkDimension(matrix.getColumnDimension(), n);
             final RealVector lower = constraint.getLowerBound();
             MathUtils.checkDimension(matrix.getRowDimension(), lower.getDimension());
-            matrices[index] = matrix instanceof CompressedSparseColumnMatrix c ?
-                    c : new CompressedSparseColumnMatrix(matrix);
-            validateFinite(matrices[index]);
+            validateFinite(matrix);
+            matrices[index] = matrix;
             lowers[index] = lower;
             uppers[index] = constraint.getUpperBound();
         }
@@ -218,9 +219,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
         }
 
         final int n = function.dim();
-        final RealMatrix p = function.getP();
-        final CompressedSparseColumnMatrix h = p instanceof CompressedSparseColumnMatrix c ?
-            c : new CompressedSparseColumnMatrix(p);
+        final RealMatrix h = function.getP();
         final RealVector q = function.getQ();
         MathUtils.checkDimension(h.getColumnDimension(), n);
         validateHessian(h);
@@ -231,7 +230,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
 
         final Blocks blocks = collectBlocks(n);
         final double[] start = getStartPoint();
-        final RealVector initialX = start == null ? new ArrayRealVector(n) : new ArrayRealVector(start);
+        final RealVector initialX = start == null ? new ArrayRealVector(n) : new ArrayRealVector(start, false);
         MathUtils.checkDimension(initialX.getDimension(), n);
         validateFinite(initialX);
         if (blocks.lowers().length == 0) {
@@ -258,7 +257,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
         final int blockCount = linearBlocks + (hasBounds ? 1 : 0);
         final int signChangeCount = Math.addExact(eqConstraint == null ? 0 : eqConstraint.dimY(),
                                                   iqConstraint == null ? 0 : iqConstraint.dimY());
-        final Blocks blocks = new Blocks(new CompressedSparseColumnMatrix[linearBlocks],
+        final Blocks blocks = new Blocks(new RealMatrix[linearBlocks],
                                          new RealVector[blockCount], new RealVector[blockCount], signChangeCount);
         int index = 0;
         if (eqConstraint != null) {
@@ -277,9 +276,9 @@ public class SparseADMMQPSolver extends QPOptimizer {
         }
         if (hasBounds) {
             final RealVector lower = lowerBounds == null ?
-                new ArrayRealVector(n, Double.NEGATIVE_INFINITY) : new ArrayRealVector(lowerBounds);
+                new ArrayRealVector(n, Double.NEGATIVE_INFINITY) : new ArrayRealVector(lowerBounds, false);
             final RealVector upper = upperBounds == null ?
-                new ArrayRealVector(n, Double.POSITIVE_INFINITY) : new ArrayRealVector(upperBounds);
+                new ArrayRealVector(n, Double.POSITIVE_INFINITY) : new ArrayRealVector(upperBounds, false);
             MathUtils.checkDimension(lower.getDimension(), n);
             MathUtils.checkDimension(upper.getDimension(), n);
             blocks.lowers()[index] = lower;
@@ -296,26 +295,34 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param initialX initial primal iterate
      * @return solution with multipliers in the original row order
      */
-    private LagrangeSolution solveWithEffectiveConstraints(final CompressedSparseColumnMatrix h,
+    private LagrangeSolution solveWithEffectiveConstraints(final RealMatrix h,
                                                            final RealVector q, final Blocks blocks,
                                                            final RealVector initialX) {
         int m = 0;
         for (final RealVector lower : blocks.lowers()) {
             m = Math.addExact(m, lower.getDimension());
         }
-        final RealVector l = concatenate(blocks.lowers(), m);
-        final RealVector u = concatenate(blocks.uppers(), m);
-        validateBounds(l, u);
         final int[] rowMap = new int[m];
         int retained = 0;
         int signChanges = 0;
-        for (int i = 0; i < m; ++i) {
-            final boolean free = l.getEntry(i) == Double.NEGATIVE_INFINITY &&
-                                 u.getEntry(i) == Double.POSITIVE_INFINITY;
-            rowMap[i] = free ? -1 : retained++;
-            if (!free && i < blocks.signChangeCount()) {
-                ++signChanges;
+        int firstRow = 0;
+        for (int b = 0; b < blocks.lowers().length; ++b) {
+            final RealVector lower = blocks.lowers()[b];
+            final RealVector upper = blocks.uppers()[b];
+            MathUtils.checkDimension(upper.getDimension(), lower.getDimension());
+            for (int i = 0; i < lower.getDimension(); ++i) {
+                final double lo = lower.getEntry(i);
+                final double hi = upper.getEntry(i);
+                if (!(lo <= hi) || lo == Double.POSITIVE_INFINITY || hi == Double.NEGATIVE_INFINITY) {
+                    throw invalid("Invalid constraint bounds");
+                }
+                final boolean free = lo == Double.NEGATIVE_INFINITY && hi == Double.POSITIVE_INFINITY;
+                rowMap[firstRow + i] = free ? -1 : retained++;
+                if (!free && firstRow + i < blocks.signChangeCount()) {
+                    ++signChanges;
+                }
             }
+            firstRow += lower.getDimension();
         }
 
         final LagrangeSolution reduced;
@@ -324,18 +331,12 @@ public class SparseADMMQPSolver extends QPOptimizer {
         } else {
             final ADMMQPMatrices.Constraints a =
                     new ADMMQPMatrices.Constraints(h.getColumnDimension(), blocks.matrices(), rowMap, retained);
-            if (retained == m) {
-                return solveConstrained(new Problem(h, a, q, l, u), initialX, signChanges);
-            }
-            final RealVector lower = new ArrayRealVector(retained);
-            final RealVector upper = new ArrayRealVector(retained);
-            for (int i = 0; i < m; ++i) {
-                if (rowMap[i] >= 0) {
-                    lower.setEntry(rowMap[i], l.getEntry(i));
-                    upper.setEntry(rowMap[i], u.getEntry(i));
-                }
-            }
+            final RealVector lower = effectiveBounds(blocks.lowers(), rowMap, retained);
+            final RealVector upper = effectiveBounds(blocks.uppers(), rowMap, retained);
             reduced = solveConstrained(new Problem(h, a, q, lower, upper), initialX, signChanges);
+        }
+        if (retained == m) {
+            return reduced;
         }
 
         // A free row has zero multiplier and projects to its original value.
@@ -343,9 +344,9 @@ public class SparseADMMQPSolver extends QPOptimizer {
         final RealVector z = new ArrayRealVector(m);
         final RealVector x = reduced.getX();
         int start = 0;
-        for (final CompressedSparseColumnMatrix block : blocks.matrices()) {
+        for (final RealMatrix block : blocks.matrices()) {
             final int offset = start;
-            block.forEachStoredEntry((row, column, value) -> {
+            ADMMQPMatrices.forEachEntry(block, (row, column, value) -> {
                 if (rowMap[offset + row] < 0) {
                     z.addToEntry(offset + row, value * x.getEntry(column));
                 }
@@ -554,7 +555,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param initialX initial primal iterate
      * @return final primal iterate with an empty multiplier vector
      */
-    private LagrangeSolution solveUnconstrained(final CompressedSparseColumnMatrix h,
+    private LagrangeSolution solveUnconstrained(final RealMatrix h,
                                                 final RealVector q, final RealVector initialX) {
         hotStart = null;
         final RealVector empty = new ArrayRealVector(0);
@@ -625,33 +626,37 @@ public class SparseADMMQPSolver extends QPOptimizer {
         stats = new Diagnostics();
     }
 
-    /**
-     * Concatenate constraint bounds in stacked matrix row order.
-     * @param blocks bound vectors
-     * @param size expected total number of entries
-     * @return concatenated vector
+    /** Reuse a single unfiltered vector or assemble the effective bounds in one pass.
+     * @param blocks bound vectors in input order
+     * @param rowMap effective row indices
+     * @param retained number of effective rows
+     * @return bound vector for the effective system
      */
-    private static RealVector concatenate(final RealVector[] blocks, final int size) {
-        if (blocks.length == 1) {
+    private static RealVector effectiveBounds(final RealVector[] blocks, final int[] rowMap, final int retained) {
+        if (blocks.length == 1 && retained == rowMap.length) {
             return blocks[0];
         }
-        final RealVector result = new ArrayRealVector(size);
-        int offset = 0;
+        final RealVector result = new ArrayRealVector(retained);
+        int row = 0;
         for (final RealVector block : blocks) {
-            result.setSubVector(offset, block);
-            offset += block.getDimension();
+            for (int i = 0; i < block.getDimension(); ++i) {
+                final int target = rowMap[row++];
+                if (target >= 0) {
+                    result.setEntry(target, block.getEntry(i));
+                }
+            }
         }
         return result;
     }
 
     /**
-     * Check symmetry of the Hessian using only its stored entries.
+     * Check the Hessian for symmetry and finite coefficients.
      * Positive semidefiniteness remains an assumption on the input QP;
      * the KKT factorization checks its expected inertia.
-     * @param h Hessian in full CSC storage
+     * @param h Hessian supplied by the objective
      */
-    private static void validateHessian(final CompressedSparseColumnMatrix h) {
-        h.forEachStoredEntry((row, column, value) -> {
+    private static void validateHessian(final RealMatrix h) {
+        ADMMQPMatrices.forEachEntry(h, (row, column, value) -> {
             if (!Double.isFinite(value) || value != h.getEntry(column, row)) {
                 throw invalid("The Hessian must be finite and symmetric");
             }
@@ -662,8 +667,8 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * Check that the stored matrix entries are finite.
      * @param matrix matrix to validate
      */
-    private static void validateFinite(final CompressedSparseColumnMatrix matrix) {
-        matrix.forEachStoredEntry((row, column, value) -> {
+    private static void validateFinite(final RealMatrix matrix) {
+        ADMMQPMatrices.forEachEntry(matrix, (row, column, value) -> {
             if (!Double.isFinite(value)) {
                 throw invalid("Non-finite matrix coefficient");
             }
@@ -692,22 +697,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
             }
         }
         return true;
-    }
-
-    /**
-     * Check consistency of the box bounds. Infinite open endpoints are valid.
-     * @param l lower bounds
-     * @param u upper bounds
-     */
-    private static void validateBounds(final RealVector l, final RealVector u) {
-        for (int i = 0; i < l.getDimension(); ++i) {
-            final double lower = l.getEntry(i);
-            final double upper = u.getEntry(i);
-            if (!(lower <= upper) || lower == Double.POSITIVE_INFINITY ||
-                upper == Double.NEGATIVE_INFINITY) {
-                throw invalid("Invalid constraint bounds");
-            }
-        }
     }
 
     /**

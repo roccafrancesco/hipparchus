@@ -18,8 +18,14 @@
 package org.hipparchus.optim.nonlinear.vector.constrained.qp.sparse;
 
 import org.hipparchus.exception.MathIllegalArgumentException;
+import org.hipparchus.linear.Array2DRowRealMatrix;
 import org.hipparchus.linear.ArrayRealVector;
+import org.hipparchus.linear.BlockRealMatrix;
 import org.hipparchus.linear.CompressedSparseColumnMatrix;
+import org.hipparchus.linear.DiagonalMatrix;
+import org.hipparchus.linear.OpenMapRealMatrix;
+import org.hipparchus.linear.OpenMapRealVector;
+import org.hipparchus.linear.RealMatrix;
 import org.hipparchus.linear.RealVector;
 import org.hipparchus.optim.InitialGuess;
 import org.hipparchus.optim.MaxIter;
@@ -389,6 +395,47 @@ class SparseADMMQPSolverTest {
         assertEquals(2, sol.getLambda().getDimension());
         assertEquals(2.0, sol.getLambda().getEntry(0), 3.0e-9);
         assertEquals(0.0, sol.getLambda().getEntry(1), 3.0e-9);
+    }
+
+    /** Use a diagonal objective, a dense constraint and read-only bounds. */
+    @Test
+    void testGenericInputs() {
+        final RealMatrix h = new DiagonalMatrix(new double[] {2.0, 2.0});
+        final RealVector q = new OpenMapRealVector(new double[] {-4.0, -6.0});
+        final RealMatrix a = new Array2DRowRealMatrix(new double[][] {{1.0, 1.0}});
+        final RealVector lower = RealVector.unmodifiableRealVector(new OpenMapRealVector(1));
+        final RealVector upper = RealVector.unmodifiableRealVector(new ArrayRealVector(1, 3.0));
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        final LagrangeSolution sol = solver.optimize(new ObjectiveFunction(new QuadraticFunction(h, q, 0.0)),
+                new LinearBoundedConstraint(a, lower, upper));
+        assertTrue(solver.isConverged());
+        assertEquals(1.0, sol.getX().getEntry(0), 1.0e-9);
+        assertEquals(2.0, sol.getX().getEntry(1), 1.0e-9);
+        assertEquals(2.0, sol.getLambda().getEntry(0), 3.0e-9);
+    }
+
+    /** Preserve multiplier order when mixing matrix formats and omitting a free row. */
+    @Test
+    void testMixedMatrixFormats() {
+        final RealMatrix h = new BlockRealMatrix(new double[][] {{2.0, 1.0}, {1.0, 2.0}});
+        final RealVector q = new OpenMapRealVector(new double[] {-5.0, -4.0});
+        final RealMatrix a = new OpenMapRealMatrix(2, 2);
+        a.setEntry(0, 1, 2.0);
+        a.setEntry(1, 0, 1.0);
+        final double inf = Double.POSITIVE_INFINITY;
+        final LinearBoundedConstraint bounds = new LinearBoundedConstraint(a,
+                new ArrayRealVector(2, -inf), new OpenMapRealVector(new double[] {inf, 1.0}));
+        final LinearInequalityConstraint lower = new LinearInequalityConstraint(
+                coordinateRow(2, 1), new OpenMapRealVector(1));
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        final LagrangeSolution sol = solver.optimize(new ObjectiveFunction(new QuadraticFunction(h, q, 0.0)),
+                lower, bounds);
+        assertTrue(solver.isConverged());
+        assertEquals(1.0, sol.getX().getEntry(0), 1.0e-9);
+        assertEquals(1.5, sol.getX().getEntry(1), 1.0e-9);
+        assertEquals(0.0, sol.getLambda().getEntry(1), 0.0);
+        assertEquals(1.5, sol.getLambda().getEntry(2), 3.0e-9);
+        assertEquals(3.0, solver.getLastProjectedPoint().getEntry(1), 3.0e-9);
     }
 
     /** Copying or transposing the constraint matrix would fail this solve. */
