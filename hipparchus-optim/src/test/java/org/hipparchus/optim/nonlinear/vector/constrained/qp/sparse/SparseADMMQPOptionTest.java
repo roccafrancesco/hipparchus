@@ -1,0 +1,89 @@
+/*
+ * Licensed to the Hipparchus project under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The Hipparchus project licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *      https://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.hipparchus.optim.nonlinear.vector.constrained.qp.sparse;
+
+import org.hipparchus.exception.MathIllegalArgumentException;
+import org.hipparchus.optim.nonlinear.vector.constrained.SparseADMMQPOption;
+
+import org.junit.jupiter.api.Test;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Tests defaults, mutable settings and tolerance validation. */
+class SparseADMMQPOptionTest {
+
+    @Test
+    void testDefaults() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        assertEquals(1.0, options.getAlpha(), 0.0);
+        assertEquals(1.0e-9, SparseADMMQPOption.DEFAULT_EPS_ABS, 0.0);
+        assertEquals(1.0e-12, SparseADMMQPOption.DEFAULT_EPS_REL, 0.0);
+        assertEquals(SparseADMMQPOption.DEFAULT_EPS_ABS, options.getEpsAbs(), 0.0);
+        assertEquals(SparseADMMQPOption.DEFAULT_EPS_REL, options.getEpsRel(), 0.0);
+        assertFalse(options.isScaling());
+        assertTrue(options.isPolishing());
+    }
+
+    @Test
+    void testIndependentTolerances() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setEpsAbs(1.0e-6);
+        assertEquals(SparseADMMQPOption.DEFAULT_EPS_REL, options.getEpsRel(), 0.0);
+        options.setEpsRel(1.0e-3);
+        assertEquals(1.0e-6, options.getEpsAbs(), 0.0);
+        assertEquals(1.0e-3, options.getEpsRel(), 0.0);
+        options.setEpsRel(0.0);
+        assertEquals(1.0e-6, options.getEpsAbs(), 0.0);
+        assertEquals(0.0, options.getEpsRel(), 0.0);
+    }
+
+    @Test
+    void testSupportedSettings() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setGmresEnabled(false);
+        options.setHotStart(true);
+        options.setPolishing(false);
+        assertFalse(options.isGmresEnabled());
+        assertTrue(options.isHotStart());
+        assertFalse(options.isPolishing());
+    }
+
+    @Test
+    void testRhoUpdateFactor() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        assertEquals(SparseADMMQPOption.DEFAULT_RHO_UPDATE_FACTOR, options.getRhoUpdateFactor(), 0.0);
+        options.setRhoUpdateFactor(10.0);
+        assertEquals(10.0, options.getRhoUpdateFactor(), 0.0);
+        assertThrows(MathIllegalArgumentException.class, () -> options.setRhoUpdateFactor(1.0));
+        assertThrows(MathIllegalArgumentException.class, () -> options.setRhoUpdateFactor(0.0));
+        assertThrows(MathIllegalArgumentException.class, () -> options.setRhoUpdateFactor(Double.NaN));
+        assertThrows(MathIllegalArgumentException.class, () -> options.setRhoUpdateFactor(Double.POSITIVE_INFINITY));
+    }
+
+    @Test
+    void testInvalidTolerance() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        assertThrows(MathIllegalArgumentException.class, () -> options.setEpsAbs(0.0));
+        assertThrows(MathIllegalArgumentException.class, () -> options.setEpsAbs(-1.0));
+        assertThrows(MathIllegalArgumentException.class, () -> options.setEpsRel(-1.0));
+        assertThrows(MathIllegalArgumentException.class, () -> options.setEpsRel(Double.NaN));
+    }
+}
