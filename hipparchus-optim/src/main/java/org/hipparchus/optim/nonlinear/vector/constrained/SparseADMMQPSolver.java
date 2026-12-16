@@ -17,13 +17,10 @@
 
 package org.hipparchus.optim.nonlinear.vector.constrained;
 
-import java.util.Arrays;
-
 import org.hipparchus.exception.LocalizedCoreFormats;
 import org.hipparchus.exception.MathIllegalArgumentException;
 import org.hipparchus.linear.ArrayRealVector;
 import org.hipparchus.linear.CompressedSparseColumnMatrix;
-import org.hipparchus.linear.DiagonalMatrix;
 import org.hipparchus.linear.RealMatrix;
 import org.hipparchus.linear.RealVector;
 import org.hipparchus.optim.ConvergenceChecker;
@@ -82,19 +79,19 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param lower lower constraint bounds
      * @param upper upper constraint bounds
      */
-    private record Problem(CompressedSparseColumnMatrix h, CompressedSparseColumnMatrix a,
+    private record Problem(CompressedSparseColumnMatrix h, ADMMQPMatrices.Constraints a,
                            RealVector q, RealVector lower, RealVector upper) { }
 
     /**
      * Constraint blocks in the Hipparchus row order: equalities, lower inequalities,
      * bounded rows, variable bounds.
-     * @param matrices coefficient matrix of each block
+     * @param matrices coefficient matrices of the linear blocks, excluding implicit variable bounds
      * @param lowers lower bounds of each block
      * @param uppers upper bounds of each block
      * @param signChangeCount number of leading rows (equalities and lower inequalities)
      *                        whose multipliers are negated on return
      */
-    private record Blocks(RealMatrix[] matrices, RealVector[] lowers, RealVector[] uppers,
+    private record Blocks(CompressedSparseColumnMatrix[] matrices, RealVector[] lowers, RealVector[] uppers,
                           int signChangeCount) {
 
         /** Store a linear constraint after checking its dimensions.
@@ -107,23 +104,20 @@ public class SparseADMMQPSolver extends QPOptimizer {
             MathUtils.checkDimension(matrix.getColumnDimension(), n);
             final RealVector lower = constraint.getLowerBound();
             MathUtils.checkDimension(matrix.getRowDimension(), lower.getDimension());
-            matrices[index] = matrix;
+            matrices[index] = matrix instanceof CompressedSparseColumnMatrix c ?
+                    c : new CompressedSparseColumnMatrix(matrix);
+            validateFinite(matrices[index]);
             lowers[index] = lower;
             uppers[index] = constraint.getUpperBound();
         }
     }
 
     /**
-     * State of a solved constrained problem.
-     * @param kkt system containing the individual penalties and LDL factors
+     * Starting point for the next constrained solve.
      * @param x primal point
-     * @param y signed multipliers before conversion to the public convention
-     * @param rows original to effective row map
-     * @param sigma configured initial regularization
-     * @param rho configured initial penalty before individual updates
+     * @param y signed ADMM multipliers in the original constraint order
      */
-    private record HotStart(ADMMQPSparseKKT kkt, RealVector x, RealVector y, int[] rows,
-                            double sigma, double rho) { }
+    private record HotStart(RealVector x, RealVector y) { }
 
     /** Counters and residuals of the last optimization. */
     private static final class Diagnostics {
@@ -139,18 +133,10 @@ public class SparseADMMQPSolver extends QPOptimizer {
         private int linearCorrections;
         /** Accepted iterative and final polishing correction candidates. */
         private int acceptedCorrections;
-        /** Attempted second-direction triangular solves. */
-        private int secondCorrections;
-        /** Accepted GMRES candidates. */
-        private int acceptedSecondCorrections;
         /** Failed numeric factorizations. */
         private int factorFailures;
         /** Successful individual penalty updates. */
         private int penaltyUpdates;
-        /** Cold restarts. */
-        private int coldRestarts;
-        /** Whether the optimization started with a retained factorization. */
-        private boolean reusedFactors;
     }
 
     /** Configuration supplied as optimization data. */
@@ -227,7 +213,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
     @Override
     public LagrangeSolution doOptimize() {
         resetDiagnostics();
-        validateSettings();
         if (function == null) {
             throw invalid("Missing quadratic objective");
         }
@@ -249,17 +234,11 @@ public class SparseADMMQPSolver extends QPOptimizer {
         final RealVector initialX = start == null ? new ArrayRealVector(n) : new ArrayRealVector(start);
         MathUtils.checkDimension(initialX.getDimension(), n);
         validateFinite(initialX);
-        if (blocks.matrices().length == 0) {
+        if (blocks.lowers().length == 0) {
             return solveUnconstrained(h, q, initialX);
         }
 
-        final CompressedSparseColumnMatrix a = ADMMQPMatrices.stack(n, blocks.matrices());
-        final int m = a.getRowDimension();
-        final RealVector l = concatenate(blocks.lowers(), m);
-        final RealVector u = concatenate(blocks.uppers(), m);
-        validateBounds(l, u);
-        validateFinite(a);
-        return solveWithEffectiveConstraints(new Problem(h, a, q, l, u), initialX, blocks.signChangeCount());
+        return solveWithEffectiveConstraints(h, q, blocks, initialX);
     }
 
     /**
@@ -273,22 +252,28 @@ public class SparseADMMQPSolver extends QPOptimizer {
         final double[] lowerBounds = getLowerBound();
         final double[] upperBounds = getUpperBound();
         final boolean hasBounds = lowerBounds != null || upperBounds != null;
-        final int blockCount = (eqConstraint == null ? 0 : 1) +
-                               (iqConstraint == null ? 0 : 1) +
-                               (bqConstraint == null ? 0 : 1) + (hasBounds ? 1 : 0);
+        final int linearBlocks = (eqConstraint == null ? 0 : 1) +
+                                 (iqConstraint == null ? 0 : 1) +
+                                 (bqConstraint == null ? 0 : 1);
+        final int blockCount = linearBlocks + (hasBounds ? 1 : 0);
         final int signChangeCount = Math.addExact(eqConstraint == null ? 0 : eqConstraint.dimY(),
                                                   iqConstraint == null ? 0 : iqConstraint.dimY());
-        final Blocks blocks = new Blocks(new RealMatrix[blockCount], new RealVector[blockCount],
-                                         new RealVector[blockCount], signChangeCount);
+        final Blocks blocks = new Blocks(new CompressedSparseColumnMatrix[linearBlocks],
+                                         new RealVector[blockCount], new RealVector[blockCount], signChangeCount);
         int index = 0;
         if (eqConstraint != null) {
             blocks.set(index++, eqConstraint, eqConstraint.getA(), n);
         }
+        // Subclasses may override the Jacobian of the supplied constraint.
         if (iqConstraint != null) {
-            blocks.set(index++, iqConstraint, iqConstraint.jacobian(new ArrayRealVector(n)), n);
+            final RealMatrix coefficients = iqConstraint.getClass() == LinearInequalityConstraint.class ?
+                    iqConstraint.getA() : iqConstraint.jacobian(new ArrayRealVector(n));
+            blocks.set(index++, iqConstraint, coefficients, n);
         }
         if (bqConstraint != null) {
-            blocks.set(index++, bqConstraint, bqConstraint.jacobian(new ArrayRealVector(n)), n);
+            final RealMatrix coefficients = bqConstraint.getClass() == LinearBoundedConstraint.class ?
+                    bqConstraint.getA() : bqConstraint.jacobian(new ArrayRealVector(n));
+            blocks.set(index++, bqConstraint, coefficients, n);
         }
         if (hasBounds) {
             final RealVector lower = lowerBounds == null ?
@@ -297,8 +282,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
                 new ArrayRealVector(n, Double.POSITIVE_INFINITY) : new ArrayRealVector(upperBounds);
             MathUtils.checkDimension(lower.getDimension(), n);
             MathUtils.checkDimension(upper.getDimension(), n);
-            final RealMatrix identity = new DiagonalMatrix(new ArrayRealVector(n, 1.0).toArray(), false);
-            blocks.matrices()[index] = identity;
             blocks.lowers()[index] = lower;
             blocks.uppers()[index] = upper;
         }
@@ -306,119 +289,130 @@ public class SparseADMMQPSolver extends QPOptimizer {
     }
 
     /**
-     * Omit unconstrained rows (both bounds infinite) from the KKT system and
-     * restore the original row order afterwards. Removed rows have zero
-     * multipliers. This may change the ADMM trajectory.
-     * @param problem problem with the original stacked constraints
+     * Select the effective rows of the original constraint blocks.
+     * @param h symmetric Hessian
+     * @param q linear term
+     * @param blocks constraints in the original row order
      * @param initialX initial primal iterate
-     * @param signChangeCount number of equality and lower inequality multipliers
-     * @return final iterate with multipliers in the original row order
+     * @return solution with multipliers in the original row order
      */
-    private LagrangeSolution solveWithEffectiveConstraints(final Problem problem, final RealVector initialX,
-                                                           final int signChangeCount) {
-        final int m = problem.a().getRowDimension();
+    private LagrangeSolution solveWithEffectiveConstraints(final CompressedSparseColumnMatrix h,
+                                                           final RealVector q, final Blocks blocks,
+                                                           final RealVector initialX) {
+        int m = 0;
+        for (final RealVector lower : blocks.lowers()) {
+            m = Math.addExact(m, lower.getDimension());
+        }
+        final RealVector l = concatenate(blocks.lowers(), m);
+        final RealVector u = concatenate(blocks.uppers(), m);
+        validateBounds(l, u);
         final int[] rowMap = new int[m];
         int retained = 0;
-        int retainedSignChanges = 0;
+        int signChanges = 0;
         for (int i = 0; i < m; ++i) {
-            final boolean free = problem.lower().getEntry(i) == Double.NEGATIVE_INFINITY &&
-                                 problem.upper().getEntry(i) == Double.POSITIVE_INFINITY;
+            final boolean free = l.getEntry(i) == Double.NEGATIVE_INFINITY &&
+                                 u.getEntry(i) == Double.POSITIVE_INFINITY;
             rowMap[i] = free ? -1 : retained++;
-            if (!free && i < signChangeCount) {
-                ++retainedSignChanges;
+            if (!free && i < blocks.signChangeCount()) {
+                ++signChanges;
             }
-        }
-        if (retained == m) {
-            return solveConstrained(problem, initialX, signChangeCount, rowMap);
         }
 
         final LagrangeSolution reduced;
         if (retained == 0) {
-            reduced = solveUnconstrained(problem.h(), problem.q(), initialX);
+            reduced = solveUnconstrained(h, q, initialX);
         } else {
+            final ADMMQPMatrices.Constraints a =
+                    new ADMMQPMatrices.Constraints(h.getColumnDimension(), blocks.matrices(), rowMap, retained);
+            if (retained == m) {
+                return solveConstrained(new Problem(h, a, q, l, u), initialX, signChanges);
+            }
             final RealVector lower = new ArrayRealVector(retained);
             final RealVector upper = new ArrayRealVector(retained);
             for (int i = 0; i < m; ++i) {
                 if (rowMap[i] >= 0) {
-                    lower.setEntry(rowMap[i], problem.lower().getEntry(i));
-                    upper.setEntry(rowMap[i], problem.upper().getEntry(i));
+                    lower.setEntry(rowMap[i], l.getEntry(i));
+                    upper.setEntry(rowMap[i], u.getEntry(i));
                 }
             }
-            final Problem effective = new Problem(problem.h(), ADMMQPMatrices.selectRows(problem.a(), rowMap, retained),
-                                                  problem.q(), lower, upper);
-            reduced = solveConstrained(effective, initialX, retainedSignChanges, rowMap);
+            reduced = solveConstrained(new Problem(h, a, q, lower, upper), initialX, signChanges);
         }
 
-        // Removed rows are evaluated at the final primal point (always feasible,
-        // zero multiplier); retained rows keep the actual ADMM projected values.
+        // A free row has zero multiplier and projects to its original value.
         final RealVector lambda = new ArrayRealVector(m);
-        final RealVector z = problem.a().operate(reduced.getX());
+        final RealVector z = new ArrayRealVector(m);
+        final RealVector x = reduced.getX();
+        int start = 0;
+        for (final CompressedSparseColumnMatrix block : blocks.matrices()) {
+            final int offset = start;
+            block.forEachStoredEntry((row, column, value) -> {
+                if (rowMap[offset + row] < 0) {
+                    z.addToEntry(offset + row, value * x.getEntry(column));
+                }
+            });
+            start += block.getRowDimension();
+        }
         for (int i = 0; i < m; ++i) {
             if (rowMap[i] >= 0) {
                 lambda.setEntry(i, reduced.getLambda().getEntry(rowMap[i]));
                 z.setEntry(i, lastZ.getEntry(rowMap[i]));
+            } else if (i >= start) {
+                z.setEntry(i, x.getEntry(i - start));
             }
         }
         lastZ = z;
-        return new LagrangeSolution(reduced.getX(), lambda, reduced.getValue());
+        return new LagrangeSolution(x, lambda, reduced.getValue());
     }
 
     /**
      * Solve a linearly constrained convex quadratic program using sparse ADMM.
-     * Reuses the previous factorization when hot starts are enabled and compatible.
      * @param problem effective constrained problem
      * @param initialX initial primal iterate
      * @param signChangeCount number of equality and lower inequality multipliers
-     * @param rowMap original to effective constraint row map
      * @return final iterate in the Hipparchus multiplier convention
      */
     private LagrangeSolution solveConstrained(final Problem problem, final RealVector initialX,
-                                              final int signChangeCount, final int[] rowMap) {
+                                              final int signChangeCount) {
         final HotStart previous = hotStart;
         hotStart = null;
-        if (canReuse(previous, problem, rowMap)) {
-            stats.reusedFactors = true;
-            final ADMMQPSparseKKT kkt = previous.kkt();
-            kkt.updateProblem(problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(), settings);
-            final RealVector z = kkt.projectStart(previous.x(), previous.y());
-            final ADMMQPSolution state = iterateConstrained(kkt, problem,
-                    new ADMMQPSolution(previous.x(), null, previous.y(), z), rowMap);
-            if (status != TerminationStatus.PENALTY_LIMIT) {
-                return solution(state, signChangeCount);
+        final int[] rowMap = problem.a().rowMap();
+        final int m = problem.a().rows();
+        final boolean warm = settings.isHotStart() && previous != null &&
+                             previous.x().getDimension() == initialX.getDimension() &&
+                             previous.y().getDimension() == rowMap.length;
+        final RealVector x = warm ? previous.x() : initialX;
+        final RealVector y = warm && m == rowMap.length ? previous.y() : new ArrayRealVector(m);
+        if (warm && m < rowMap.length) {
+            for (int i = 0; i < rowMap.length; ++i) {
+                if (rowMap[i] >= 0) {
+                    y.setEntry(rowMap[i], previous.y().getEntry(i));
+                }
             }
-            // The hot attempt hit the penalty limit: restart cold.
-            ++stats.coldRestarts;
-            stats.primalResidual = Double.NaN;
-            stats.dualResidual = Double.NaN;
-            stats.linearResidual = Double.NaN;
         }
 
-        final ADMMQPSolution start = new ADMMQPSolution(initialX, null,
-                new ArrayRealVector(problem.a().getRowDimension()), problem.a().operate(initialX));
         final ADMMQPSparseKKT kkt;
         try {
-            kkt = new ADMMQPSparseKKT(problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(),
-                                      settings, stats.factorFailures);
+            kkt = new ADMMQPSparseKKT(problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(), settings);
         } catch (MathIllegalArgumentException ex) {
             status = TerminationStatus.FACTORIZATION_FAILED;
-            ++stats.factorFailures;
-            return solution(start, signChangeCount);
+            stats.factorFailures = 1;
+            return solution(new ADMMQPSolution(x, null, y, problem.a().operate(x)), signChangeCount);
         }
-        return solution(iterateConstrained(kkt, problem, start, rowMap), signChangeCount);
-    }
-
-    /**
-     * Check whether a retained solved state can warm-start the current problem.
-     * @param previous retained state (may be null)
-     * @param problem current effective problem
-     * @param rowMap original to effective row map
-     * @return true if hot starts are enabled and the structure matches
-     */
-    private boolean canReuse(final HotStart previous, final Problem problem, final int[] rowMap) {
-        return settings.isHotStart() && previous != null &&
-               previous.sigma() == settings.getSigma() && previous.rho() == settings.getRho() &&
-               Arrays.equals(previous.rows(), rowMap) &&
-               previous.kkt().matches(problem.h(), problem.a());
+        final RealVector z = warm ? kkt.projectStart(x, y) : problem.a().operate(x);
+        final ADMMQPSolution state = iterateConstrained(kkt, problem, new ADMMQPSolution(x, null, y, z));
+        if (settings.isHotStart() && status == TerminationStatus.SOLVED) {
+            RealVector multipliers = state.getLambda();
+            if (m < rowMap.length) {
+                multipliers = new ArrayRealVector(rowMap.length);
+                for (int i = 0; i < rowMap.length; ++i) {
+                    if (rowMap[i] >= 0) {
+                        multipliers.setEntry(i, state.getLambda().getEntry(rowMap[i]));
+                    }
+                }
+            }
+            hotStart = new HotStart(state.getX(), multipliers);
+        }
+        return solution(state, signChangeCount);
     }
 
     /**
@@ -426,11 +420,10 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param kkt regularized system for the current problem
      * @param problem effective problem
      * @param start initial ADMM state
-     * @param rowMap original to effective constraint row map
      * @return last finite internal iterate
      */
     private ADMMQPSolution iterateConstrained(final ADMMQPSparseKKT kkt, final Problem problem,
-                                              final ADMMQPSolution start, final int[] rowMap) {
+                                              final ADMMQPSolution start) {
         final double epsAbs = settings.getEpsAbs();
         final double epsRel = settings.getEpsRel();
         final double qNorm = problem.q().getLInfNorm();
@@ -446,8 +439,8 @@ public class SparseADMMQPSolver extends QPOptimizer {
             final RealVector ax = kkt.getLastAx();
             final RealVector hx = kkt.getLastHx();
             final RealVector aty = problem.a().preMultiply(next.getLambda());
-            final double rp = ax.subtract(next.getZ()).getLInfNorm();
-            final double rd = hx.add(problem.q()).add(aty).getLInfNorm();
+            final double rp = primalResidual(ax, next.getZ());
+            final double rd = dualResidual(hx, problem.q(), aty);
             final double residual = Math.max(rp, rd);
             if (!Double.isFinite(residual) || !isFinite(next.getX()) || !isFinite(next.getLambda())) {
                 status = TerminationStatus.NUMERICAL_FAILURE;
@@ -497,14 +490,37 @@ public class SparseADMMQPSolver extends QPOptimizer {
         }
 
         recordLinearDiagnostics(kkt);
-        if (status == TerminationStatus.SOLVED && settings.isPolishing()) {
+        if (status == TerminationStatus.SOLVED && settings.isPolish()) {
             state = polish(problem, state);
         }
-        if (settings.isHotStart() && status == TerminationStatus.SOLVED) {
-            hotStart = new HotStart(kkt, state.getX(), state.getLambda(), rowMap,
-                                    settings.getSigma(), settings.getRho());
-        }
         return state;
+    }
+
+    /** Compute the primal residual norm without allocating a difference vector.
+     * @param ax constraint product
+     * @param z projected point
+     * @return infinity norm of Ax - z
+     */
+    private static double primalResidual(final RealVector ax, final RealVector z) {
+        double norm = 0.0;
+        for (int i = 0; i < ax.getDimension(); ++i) {
+            norm = Math.max(norm, Math.abs(ax.getEntry(i) - z.getEntry(i)));
+        }
+        return norm;
+    }
+
+    /** Compute the dual residual norm without allocating intermediate sums.
+     * @param hx Hessian product
+     * @param q linear term
+     * @param aty transposed constraint product
+     * @return infinity norm of Hx + q + A^T y
+     */
+    private static double dualResidual(final RealVector hx, final RealVector q, final RealVector aty) {
+        double norm = 0.0;
+        for (int i = 0; i < hx.getDimension(); ++i) {
+            norm = Math.max(norm, Math.abs(hx.getEntry(i) + q.getEntry(i) + aty.getEntry(i)));
+        }
+        return norm;
     }
 
     /**
@@ -551,7 +567,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
 
         final ADMMQPSparseKKT kkt;
         try {
-            kkt = new ADMMQPSparseKKT(h, null, q, empty, empty, settings, 0);
+            kkt = new ADMMQPSparseKKT(h, null, q, empty, empty, settings);
         } catch (MathIllegalArgumentException ex) {
             status = TerminationStatus.FACTORIZATION_FAILED;
             stats.factorFailures = 1;
@@ -586,31 +602,14 @@ public class SparseADMMQPSolver extends QPOptimizer {
     }
 
     /**
-     * Accumulate linear-solver diagnostics within one optimization.
-     * @param kkt sparse linear solver used for the last attempt
+     * Record the linear-solver diagnostics before any optional polishing.
+     * @param kkt sparse linear solver for the current problem
      */
     private void recordLinearDiagnostics(final ADMMQPSparseKKT kkt) {
-        stats.numericFactors += kkt.getNumericFactors();
-        // The KKT counter already includes failures from a preceding hot attempt.
+        stats.numericFactors = kkt.getNumericFactors();
         stats.factorFailures = kkt.getFactorFailures();
-        stats.linearCorrections += kkt.getLinearCorrections();
-        stats.acceptedCorrections += kkt.getAcceptedLinearCorrections();
-        stats.secondCorrections += kkt.getSecondCorrections();
-        stats.acceptedSecondCorrections += kkt.getAcceptedSecondCorrections();
-    }
-
-    /** Check that the supplied settings satisfy the solver's requirements. */
-    private void validateSettings() {
-        if (settings.isScaling()) {
-            throw invalid("Scaling is not supported by this optimizer");
-        }
-        if (settings.getAlpha() != SparseADMMQPOption.DEFAULT_ALPHA ||
-            settings.getRhoMin() != SparseADMMQPOption.DEFAULT_RHO_MIN ||
-            settings.getRhoMax() != SparseADMMQPOption.DEFAULT_RHO_MAX ||
-            settings.getMaxRhoIteration() != SparseADMMQPOption.DEFAULT_MAX_RHO_ITERATION ||
-            settings.getEpsInfeasible() != SparseADMMQPOption.DEFAULT_EPS_INFEASIBLE) {
-            throw invalid("Unsupported ADMM option");
-        }
+        stats.linearCorrections = kkt.getLinearCorrections();
+        stats.acceptedCorrections = kkt.getAcceptedLinearCorrections();
     }
 
     /** {@inheritDoc} */
@@ -633,6 +632,9 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @return concatenated vector
      */
     private static RealVector concatenate(final RealVector[] blocks, final int size) {
+        if (blocks.length == 1) {
+            return blocks[0];
+        }
         final RealVector result = new ArrayRealVector(size);
         int offset = 0;
         for (final RealVector block : blocks) {
@@ -797,22 +799,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
     }
 
     /**
-     * Get number of attempted second-direction triangular solves.
-     * @return number of attempted second-direction triangular solves
-     */
-    public int getSecondCorrections() {
-        return stats.secondCorrections;
-    }
-
-    /**
-     * Get number of accepted GMRES correction candidates.
-     * @return number of accepted GMRES correction candidates
-     */
-    public int getAcceptedSecondCorrections() {
-        return stats.acceptedSecondCorrections;
-    }
-
-    /**
      * Get number of failed numeric factorizations.
      * @return number of failed numeric factorizations
      */
@@ -826,22 +812,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
      */
     public int getPenaltyUpdates() {
         return stats.penaltyUpdates;
-    }
-
-    /**
-     * Check whether the last optimization started with previously computed factors.
-     * @return true if the initial factorization was reused, even after a cold restart
-     */
-    public boolean isFactorizationReused() {
-        return stats.reusedFactors;
-    }
-
-    /**
-     * Get the number of cold restarts in the last optimization.
-     * @return one if the hot attempt reached the penalty limit and restarted, zero otherwise
-     */
-    public int getColdRestarts() {
-        return stats.coldRestarts;
     }
 
     /**

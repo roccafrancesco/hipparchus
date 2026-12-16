@@ -398,18 +398,43 @@ public final class SparseQuasiDefiniteLDLDecomposition {
         return factorValues();
     }
 
+    /** Update only the numerical factors of the specified solver.
+     * @param upper upper triangle with the analyzed pattern
+     * @param factors solver from this symbolic analysis
+     */
+    synchronized void refactorInPlace(final CompressedSparseColumnMatrix upper, final Factorization factors) {
+        if (factors.lp != lp) {
+            throw invalidStructure("Factors belong to another symbolic analysis");
+        }
+        upper.copyValues(ax, valueMap);
+        factors.positives = -1;
+        factors.positives = factorValues(factors.lx, factors.d, factors.dInv);
+    }
+
     /**
      * Compute numerical factors using the symbolic analysis and workspace.
      * @return independent numerical factors
      */
     private Factorization factorValues() {
-        for (final double v : ax) {
-            checkFinite(v);
-        }
-
         final double[] lx = new double[lp[n]];
         final double[] d = new double[n];
         final double[] dInv = new double[n];
+        final int positives = factorValues(lx, d, dInv);
+        return new Factorization(lp, factorRows, lx, d, dInv, permutation, positives);
+    }
+
+    /**
+     * Factor the permuted coefficients into the supplied storage.
+     * Each column is read only up to its current insertion position.
+     * @param lx strictly lower entries of L
+     * @param d diagonal entries of D
+     * @param dInv reciprocals of the diagonal entries
+     * @return number of positive pivots
+     */
+    private int factorValues(final double[] lx, final double[] d, final double[] dInv) {
+        for (final double v : ax) {
+            checkFinite(v);
+        }
         Arrays.fill(y, 0.0);
         System.arraycopy(lp, 0, next, 0, lp.length);
         int positives = 0;
@@ -443,7 +468,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
                 ++positives;
             }
         }
-        return new Factorization(lp, factorRows, lx, d, dInv, permutation, positives);
+        return positives;
     }
 
     /** Reject non-finite arithmetic. */
@@ -453,7 +478,11 @@ public final class SparseQuasiDefiniteLDLDecomposition {
         }
     }
 
-    /** Immutable numerical factors with sparse triangular solves. */
+    /**
+     * Independent numerical factors with sparse triangular solves.
+     * Only an explicit call to {@link SparseQuasiDefiniteLDLDecomposer#refactorInPlace}
+     * overwrites the factors.
+     */
     public static final class Factorization implements DecompositionSolver {
         /** CSC column offsets of the strictly lower factor. */
         private final int[] lp;
@@ -467,8 +496,8 @@ public final class SparseQuasiDefiniteLDLDecomposition {
         private final double[] dInv;
         /** Permutation from factorization order to original order. */
         private final int[] order;
-        /** Number of positive pivots. */
-        private final int positives;
+        /** Number of positive pivots, or -1 after a failed numerical update. */
+        private int positives;
 
         private Factorization(final int[] lp, final int[] li, final double[] lx,
                               final double[] d, final double[] dInv,
@@ -482,11 +511,20 @@ public final class SparseQuasiDefiniteLDLDecomposition {
             this.positives = positives;
         }
 
+        /** Prevent access to incomplete numerical factors. */
+        private void checkValid() {
+            if (!isNonSingular()) {
+                throw new MathIllegalStateException(LocalizedCoreFormats.SIMPLE_MESSAGE,
+                                                    "Numerical factorization failed");
+            }
+        }
+
         /**
          * Get positive inertia count.
          * @return positive inertia count
          */
         public int getPositivePivotCount() {
+            checkValid();
             return positives;
         }
 
@@ -495,7 +533,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
          * @return negative inertia count
          */
         public int getNegativePivotCount() {
-            return d.length - positives;
+            return d.length - getPositivePivotCount();
         }
 
         /**
@@ -503,6 +541,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
          * @return diagonal of D in factorization order
          */
         public RealVector getDiagonal() {
+            checkValid();
             return new ArrayRealVector(d, true);
         }
 
@@ -511,6 +550,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
          * @return independent sparse copy of L
          */
         public CompressedSparseColumnMatrix getL() {
+            checkValid();
             final int n = d.length;
             final long size = (long) lp[n] + n;
             if (size > Integer.MAX_VALUE - 8L) {
@@ -537,12 +577,14 @@ public final class SparseQuasiDefiniteLDLDecomposition {
          * @return copy of D, using the existing diagonal-matrix class
          */
         public DiagonalMatrix getD() {
+            checkValid();
             return new DiagonalMatrix(d);
         }
 
         /** {@inheritDoc} */
         @Override
         public RealVector solve(final RealVector b) {
+            checkValid();
             MathUtils.checkNotNull(b);
             final int n = d.length;
             if (b.getDimension() != n) {
@@ -585,6 +627,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
         /** {@inheritDoc} */
         @Override
         public RealMatrix solve(final RealMatrix b) {
+            checkValid();
             MathUtils.checkNotNull(b);
             if (b.getRowDimension() != d.length) {
                 throw new MathIllegalArgumentException(LocalizedCoreFormats.DIMENSIONS_MISMATCH,
@@ -600,7 +643,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
         /** {@inheritDoc} */
         @Override
         public boolean isNonSingular() {
-            return true;
+            return positives >= 0;
         }
 
         /**
@@ -609,6 +652,7 @@ public final class SparseQuasiDefiniteLDLDecomposition {
          */
         @Override
         public RealMatrix getInverse() {
+            checkValid();
             // The inverse is generally dense. Avoid allocating an additional
             // dense identity; solve one column at a time.
             final RealMatrix result = MatrixUtils.createRealMatrix(d.length, d.length);

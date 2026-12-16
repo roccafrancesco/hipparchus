@@ -68,6 +68,13 @@ public class LinearBoundedConstraint extends BoundedConstraint implements Optimi
         return a.operate(x);
     }
 
+    /** Borrow the coefficients for read-only access by solvers in this package.
+     * @return coefficient matrix
+     */
+    RealMatrix getA() {
+        return a;
+    }
+
     /** {@inheritDoc} */
     @Override
     public RealMatrix jacobian(final RealVector x) {

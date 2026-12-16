@@ -91,6 +91,26 @@ public class SparseQuasiDefiniteLDLDecomposer implements MatrixDecomposer {
     }
 
     /**
+     * Update one factorization using the current entries of the last analyzed CSC matrix.
+     * The caller must have exclusive access to the factors during the update.
+     * If numerical factorization fails, the factors cannot be used until a successful update.
+     * @param matrix previously analyzed matrix with unchanged structure
+     * @param factors numerical factors from the same symbolic analysis
+     * @throws MathIllegalArgumentException if the matrix or factors are incompatible
+     * or the numerical factorization fails
+     */
+    public synchronized void refactorInPlace(final CompressedSparseColumnMatrix matrix,
+                                             final SparseQuasiDefiniteLDLDecomposition.Factorization factors) {
+        MathUtils.checkNotNull(factors);
+        if (symbolic == null || matrix != previousMatrix || matrix.getStructureVersion() != previousVersion) {
+            throw new MathIllegalArgumentException(LocalizedCoreFormats.SIMPLE_MESSAGE,
+                                                   "Expected the analyzed matrix with unchanged structure");
+        }
+        symbolic.refactorInPlace(upperTriangle ? matrix :
+                SparseQuasiDefiniteLDLDecomposition.extractUpperTriangle(matrix), factors);
+    }
+
+    /**
      * Analyze a symmetric upper-triangular sparsity pattern.
      * @param upper upper triangle of the matrix
      * @return symbolic decomposition

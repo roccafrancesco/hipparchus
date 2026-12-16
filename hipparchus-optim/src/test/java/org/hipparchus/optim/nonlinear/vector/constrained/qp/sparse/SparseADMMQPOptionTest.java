@@ -33,20 +33,19 @@ class SparseADMMQPOptionTest {
     @Test
     void testDefaults() {
         final SparseADMMQPOption options = new SparseADMMQPOption();
-        assertEquals(1.0, options.getAlpha(), 0.0);
         assertEquals(1.0e-9, SparseADMMQPOption.DEFAULT_EPS_ABS, 0.0);
         assertEquals(1.0e-12, SparseADMMQPOption.DEFAULT_EPS_REL, 0.0);
         assertEquals(SparseADMMQPOption.DEFAULT_EPS_ABS, options.getEpsAbs(), 0.0);
         assertEquals(SparseADMMQPOption.DEFAULT_EPS_REL, options.getEpsRel(), 0.0);
-        assertFalse(options.isScaling());
-        assertFalse(options.isGmresEnabled());
-        assertTrue(options.isPolishing());
         assertTrue(options.isRefineIteration());
         assertEquals(10, options.getRefineMax());
         assertTrue(options.isPolish());
         assertEquals(3, options.getPolishMax());
         assertEquals(1.0e-6, options.getSigma(), 0.0);
         assertEquals(0.1, options.getRho(), 0.0);
+        assertTrue(options.updateRho());
+        assertEquals(500.0, options.getRhoUpdateFactor(), 0.0);
+        assertFalse(options.isHotStart());
     }
 
     @Test
@@ -63,39 +62,36 @@ class SparseADMMQPOptionTest {
     }
 
     @Test
-    void testSupportedSettings() {
+    void testPenaltyAndHotStartSettings() {
         final SparseADMMQPOption options = new SparseADMMQPOption();
-        options.setGmresEnabled(true);
-        assertTrue(options.isGmresEnabled());
-        options.setGmresEnabled(false);
         options.setHotStart(true);
-        options.setPolishing(false);
-        assertFalse(options.isGmresEnabled());
+        options.setUpdateRho(false);
+        options.setRho(1.0);
+        options.setSigma(1.0e-5);
         assertTrue(options.isHotStart());
-        assertFalse(options.isPolishing());
+        assertFalse(options.updateRho());
+        assertEquals(1.0, options.getRho(), 0.0);
+        assertEquals(1.0e-5, options.getSigma(), 0.0);
+        assertEquals(500.0, options.getRhoUpdateFactor(), 0.0);
     }
 
     @Test
     void testIndependentCorrectionSettings() {
         final SparseADMMQPOption options = new SparseADMMQPOption();
         options.setRefineMax(5);
+        options.setPolishMax(2);
         options.setRefineIteration(false);
         assertFalse(options.isRefineIteration());
-        assertEquals(5, options.getRefineMax());
-        assertTrue(options.isPolishing());
+        assertTrue(options.isPolish());
         options.setPolish(false);
         options.setRefineIteration(true);
-        assertFalse(options.isPolishing());
-        options.setPolishMax(2);
-        assertEquals(2, options.getPolishIteration());
-        options.setPolishing(true);
-        options.setPolishingIteration(4);
-        assertTrue(options.isPolish());
-        assertEquals(4, options.getPolishMax());
+        assertFalse(options.isPolish());
+        assertTrue(options.isRefineIteration());
+        assertEquals(2, options.getPolishMax());
         assertEquals(5, options.getRefineMax());
-        options.setRho(1.0);
-        assertEquals(1.0, options.getRho(), 0.0);
-        assertEquals(500.0, options.getRhoUpdateFactor(), 0.0);
+        options.setPolish(true);
+        assertTrue(options.isPolish());
+        assertEquals(2, options.getPolishMax());
     }
 
     @Test
@@ -130,6 +126,9 @@ class SparseADMMQPOptionTest {
         assertThrows(MathIllegalArgumentException.class, () -> options.setEpsAbs(0.0));
         assertThrows(MathIllegalArgumentException.class, () -> options.setEpsAbs(-1.0));
         assertThrows(MathIllegalArgumentException.class, () -> options.setEpsRel(-1.0));
-        assertThrows(MathIllegalArgumentException.class, () -> options.setEpsRel(Double.NaN));
+        for (final double invalid : new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+            assertThrows(MathIllegalArgumentException.class, () -> options.setEpsAbs(invalid));
+            assertThrows(MathIllegalArgumentException.class, () -> options.setEpsRel(invalid));
+        }
     }
 }

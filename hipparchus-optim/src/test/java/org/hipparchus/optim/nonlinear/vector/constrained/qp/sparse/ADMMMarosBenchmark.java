@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -54,11 +55,14 @@ final class ADMMMarosBenchmark {
     private static final String DIRECTORY = "org.hipparchus.optim.nonlinear.vector.constrained.maros_meszaros";
 
     /** CSV fields emitted for each completed solve. */
-    private static final String HEADER = "problem,n,m,gmres,status,residual_pass,absolute_pass,iterations,kkt_solves," +
-            "numeric_factors,linear_corrections,second_corrections,primal,stationarity,primal_violation," +
+    private static final String HEADER = "problem,n,m,status,iterations,kkt_solves,numeric_factors," +
+            "primal,stationarity,primal_violation," +
             "primal_tol,dual_tol,objective,expected,objective_pass,solve_ms,nnz_H,nnz_A,equality_violation," +
             "inequality_violation,bounds_violation,complementarity,dual_violation,lambda_norm," +
             "objective_error,objective_limit,penalty_updates,factor_failures,eps_abs,eps_rel,max_iterations,result";
+
+    /** Column names shared by worker validation and the console summary. */
+    private static final List<String> COLUMNS = List.of(HEADER.split(","));
 
     /** Resolve resources from the module, repository root or test class path. */
     private static Path directory() throws IOException {
@@ -113,7 +117,6 @@ final class ADMMMarosBenchmark {
         Files.createDirectories(output);
         final Path report = output.resolve("admm-" + size + ".csv");
         final boolean verbose = Boolean.getBoolean("qp.sparse.verbose");
-        final String[] labels = HEADER.split(",");
         int failed = 0;
         try (BufferedWriter writer = Files.newBufferedWriter(report)) {
             writer.write(HEADER.replace(',', ';') + ";wall_seconds;timeout_seconds;rho_update_factor;" +
@@ -141,7 +144,7 @@ final class ADMMMarosBenchmark {
                 writer.newLine();
                 writer.flush();
                 if (verbose) {
-                    printResult(size, name, result, wall, labels, row);
+                    printResult(size, name, result, wall, row);
                 }
             }
         }
@@ -149,22 +152,26 @@ final class ADMMMarosBenchmark {
                           size, files.size() - failed, failed, report);
     }
 
-    /** Print the measured values with the same labels as the CSV report. */
+    /** Print one line per problem. The CSV retains full precision and diagnostics. */
     private static void printResult(final int size, final String name, final String result,
-                                    final double wall, final String[] labels, final String row) {
+                                    final double wall, final String row) {
         final String[] fields = row.split(",", -1);
-        final StringBuilder detail = new StringBuilder();
-        for (int i = 1; i < fields.length - 1; ++i) {
-            if (!fields[i].isEmpty()) {
-                detail.append(' ').append(labels[i]).append('=').append(fields[i]);
-            }
+        final String iterations = fields[COLUMNS.indexOf("iterations")];
+        if (iterations.isEmpty()) {
+            System.out.printf(Locale.ROOT, "[ADMM %d] %s %s wall_seconds=%.3f%n", size, name, result, wall);
+        } else {
+            System.out.printf(Locale.ROOT,
+                    "[ADMM %d] %s %s iterations=%s primal=%.3e stationarity=%.3e solve_ms=%s%n",
+                    size, name, result, iterations,
+                    Double.parseDouble(fields[COLUMNS.indexOf("primal")]),
+                    Double.parseDouble(fields[COLUMNS.indexOf("stationarity")]),
+                    fields[COLUMNS.indexOf("solve_ms")]);
         }
-        System.out.printf(Locale.ROOT, "[ADMM %d] %s %s%s wall_seconds=%.3f%n", size, result, name, detail, wall);
     }
 
     /** Keep the CSV schema intact when a worker cannot return metrics. */
     private static String emptyRow(final String name, final String result) {
-        return name + ",".repeat(HEADER.split(",").length - 1) + result;
+        return name + ",".repeat(COLUMNS.size() - 1) + result;
     }
 
     /** Collect a single CSV record and retain worker diagnostics on error. */
@@ -175,7 +182,7 @@ final class ADMMMarosBenchmark {
         final String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         final Process process = new ProcessBuilder(java, "-cp", cp, ADMMMarosBenchmark.class.getName(),
                 file.toAbsolutePath().toString(), Double.toString(option.getEpsAbs()), Double.toString(option.getEpsRel()),
-                Double.toString(option.getRhoUpdateFactor()), Boolean.toString(option.isGmresEnabled()),
+                Double.toString(option.getRhoUpdateFactor()),
                 Boolean.toString(option.isRefineIteration()), Integer.toString(option.getRefineMax()),
                 Boolean.toString(option.isPolish()), Integer.toString(option.getPolishMax()),
                 Double.toString(option.getSigma()), Double.toString(option.getRho()),
@@ -191,7 +198,7 @@ final class ADMMMarosBenchmark {
                     row = lines.filter(line -> line.toUpperCase(Locale.ROOT).startsWith(name + ","))
                                .findFirst().orElse("");
                 }
-                if (row.split(",").length == HEADER.split(",").length) {
+                if (row.split(",").length == COLUMNS.size()) {
                     Files.deleteIfExists(log);
                     return row;
                 }
@@ -206,37 +213,33 @@ final class ADMMMarosBenchmark {
 
     /** Solve one problem in an isolated JVM.
      * @param args QPS path, absolute and relative tolerances, penalty update factor
-     * and optional GMRES, refinement, polishing, regularization and penalty settings
+     * and optional refinement, polishing, regularization and penalty settings
      * @throws IOException if the input cannot be read
      */
     public static void main(final String[] args) throws IOException {
-        if (args.length != 4 && args.length != 5 && args.length != 12) {
+        if (args.length != 4 && args.length != 11) {
             throw new IllegalArgumentException("Expected <file> <epsAbs> <epsRel> <rhoUpdateFactor> " +
-                    "[gmres [refineIteration refineMax polish polishMax sigma rho updateRho]]");
+                    "[refineIteration refineMax polish polishMax sigma rho updateRho]");
         }
         final SparseADMMQPOption option = new SparseADMMQPOption();
         option.setEpsAbs(Double.parseDouble(args[1]));
         option.setEpsRel(Double.parseDouble(args[2]));
         option.setRhoUpdateFactor(Double.parseDouble(args[3]));
-        if (args.length >= 5) {
-            option.setGmresEnabled(Boolean.parseBoolean(args[4]));
-        }
-        if (args.length == 12) {
-            option.setRefineIteration(Boolean.parseBoolean(args[5]));
-            option.setRefineMax(Integer.parseInt(args[6]));
-            option.setPolish(Boolean.parseBoolean(args[7]));
-            option.setPolishingIteration(Integer.parseInt(args[8]));
-            option.setSigma(Double.parseDouble(args[9]));
-            option.setRho(Double.parseDouble(args[10]));
-            option.setUpdateRho(Boolean.parseBoolean(args[11]));
+        if (args.length == 11) {
+            option.setRefineIteration(Boolean.parseBoolean(args[4]));
+            option.setRefineMax(Integer.parseInt(args[5]));
+            option.setPolish(Boolean.parseBoolean(args[6]));
+            option.setPolishMax(Integer.parseInt(args[7]));
+            option.setSigma(Double.parseDouble(args[8]));
+            option.setRho(Double.parseDouble(args[9]));
+            option.setUpdateRho(Boolean.parseBoolean(args[10]));
         }
         System.out.println(solve(Path.of(args[0]), option));
     }
 
     /** Solve one problem and evaluate its residuals in extended precision. */
     private static String solve(final Path path, final SparseADMMQPOption opt) throws IOException {
-        final int budget = 50000;
-        final boolean gmres = opt.isGmresEnabled();
+        final int budget = SparseADMMQPSolver.DEFAULT_MAX_ITERATIONS;
         final MarosMeszarosSparseProblemLoader.SparseProblem problem =
                 new MarosMeszarosSparseProblemLoader().loadSparseProblem(path);
         final CompressedSparseColumnMatrix h = problem.h();
@@ -312,12 +315,11 @@ final class ADMMMarosBenchmark {
                               !certificate ? "FAIL_RESIDUAL" : !objectivePass ? "FAIL_OBJECTIVE" : "PASS";
         final String name = path.getFileName().toString();
         return String.format(Locale.ROOT,
-                "%s,%d,%d,%b,%s,%b,%b,%d,%d,%d,%d,%d,%s,%s,%s,%s,%s,%s,%s,%b,%.3f," +
+                "%s,%d,%d,%s,%d,%d,%d,%s,%s,%s,%s,%s,%s,%s,%b,%.3f," +
                 "%d,%d,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%s,%s,%d,%s",
-                name.substring(0, name.lastIndexOf('.')), n, m, gmres,
-                solver.getTerminationStatus(), certificate, Math.max(feasibility, Math.max(rp, rd)) <= epsAbs,
-                solver.getIterations(), total, solver.getNumericFactors(), solver.getLinearCorrections(),
-                solver.getSecondCorrections(), rp, rd, feasibility, pt, dt, sol.getValue(), expected,
+                name.substring(0, name.lastIndexOf('.')), n, m, solver.getTerminationStatus(),
+                solver.getIterations(), total, solver.getNumericFactors(),
+                rp, rd, feasibility, pt, dt, sol.getValue(), expected,
                 objectivePass, ms, h.getStoredEntryCount(), a.getStoredEntryCount(), equality, inequality,
                 bounds, complementarity, dualViolation, sol.getLambda().getLInfNorm(), error, limit,
                 solver.getPenaltyUpdates(), solver.getFactorFailures(), epsAbs, epsRel, budget, result);

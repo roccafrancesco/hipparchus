@@ -17,8 +17,10 @@
 
 package org.hipparchus.optim.nonlinear.vector.constrained;
 
+import org.hipparchus.linear.ArrayRealVector;
 import org.hipparchus.linear.CompressedSparseColumnMatrix;
-import org.hipparchus.linear.RealMatrix;
+import org.hipparchus.linear.CompressedSparseColumnMatrix.ColumnEntryConsumer;
+import org.hipparchus.linear.CompressedSparseColumnMatrix.EntryConsumer;
 import org.hipparchus.linear.RealVector;
 
 /** Sparse matrix assembly for quadratic programming. */
@@ -27,68 +29,104 @@ final class ADMMQPMatrices {
     private ADMMQPMatrices() { }
 
     /**
-     * Concatenate the validated constraint matrices in row order.
-     * @param n number of columns
-     * @param blocks non-null constraint matrices with n columns, in output row order
-     * @return stacked sparse matrix
+     * Read-only view of the effective rows of the supplied constraint blocks.
+     * Each two-sided constraint has one row. Variable bounds use an implicit
+     * identity after the linear blocks.
+     * @param columns number of variables
+     * @param blocks linear constraint matrices in input order
+     * @param rowMap effective row index for each original row, or -1 for a free row
+     * @param rows number of effective rows
      */
-    static CompressedSparseColumnMatrix stack(final int n, final RealMatrix... blocks) {
-        final CompressedSparseColumnMatrix[] matrices = new CompressedSparseColumnMatrix[blocks.length];
-        final int[] offsets = new int[blocks.length];
-        int m = 0;
-        for (int b = 0; b < blocks.length; ++b) {
-            matrices[b] = blocks[b] instanceof CompressedSparseColumnMatrix c ?
-                    c : new CompressedSparseColumnMatrix(blocks[b]);
-            offsets[b] = m;
-            m = Math.addExact(m, matrices[b].getRowDimension());
+    record Constraints(int columns, CompressedSparseColumnMatrix[] blocks, int[] rowMap, int rows) {
+
+        /** Check whether a single CSC block supplies all effective rows unchanged.
+         * @return true for direct access to the first block
+         */
+        private boolean singleBlock() {
+            return blocks.length == 1 && blocks[0].getRowDimension() == rows && rowMap[rows - 1] == rows - 1;
         }
-        final CompressedSparseColumnMatrix.Builder result = CompressedSparseColumnMatrix.builder(m, n);
-        for (int j = 0; j < n; ++j) {
-            final int column = j;
-            for (int b = 0; b < blocks.length; ++b) {
-                final int offset = offsets[b];
-                matrices[b].forEachStoredEntry(column, (row, value) -> result.add(row + offset, column, value));
+
+        /** Visit the effective entries of one column in row order.
+         * @param column variable index
+         * @param consumer coefficient visitor
+         */
+        void forEachStoredEntry(final int column, final ColumnEntryConsumer consumer) {
+            if (singleBlock()) {
+                blocks[0].forEachStoredEntry(column, consumer);
+                return;
+            }
+            int start = 0;
+            for (final CompressedSparseColumnMatrix block : blocks) {
+                final int offset = start;
+                block.forEachStoredEntry(column, (row, value) -> {
+                    final int target = rowMap[offset + row];
+                    if (target >= 0) {
+                        consumer.accept(target, value);
+                    }
+                });
+                start += block.getRowDimension();
+            }
+            if (start < rowMap.length && rowMap[start + column] >= 0) {
+                consumer.accept(rowMap[start + column], 1.0);
             }
         }
-        return result.build();
-    }
 
-    /**
-     * Select constraint rows in their original order without a dense intermediate.
-     * @param a original sparse matrix
-     * @param rowMap original-to-reduced row indices, or -1 for omitted rows
-     * @param retained number of retained rows (strictly positive)
-     * @return reduced constraint matrix
-     */
-    static CompressedSparseColumnMatrix selectRows(final CompressedSparseColumnMatrix a,
-                                                  final int[] rowMap, final int retained) {
-        final int n = a.getColumnDimension();
-        final CompressedSparseColumnMatrix.Builder result = CompressedSparseColumnMatrix.builder(retained, n);
-        for (int j = 0; j < n; ++j) {
-            final int column = j;
-            a.forEachStoredEntry(column, (row, value) -> {
-                if (rowMap[row] >= 0) {
-                    result.add(rowMap[row], column, value);
-                }
-            });
+        /** Visit all effective coefficients in column order.
+         * @param consumer coefficient visitor
+         */
+        void forEachStoredEntry(final EntryConsumer consumer) {
+            if (singleBlock()) {
+                blocks[0].forEachStoredEntry(consumer);
+                return;
+            }
+            for (int j = 0; j < columns; ++j) {
+                final int column = j;
+                forEachStoredEntry(column, (row, value) -> consumer.accept(row, column, value));
+            }
         }
-        return result.build();
+
+        /** Multiply the effective constraint matrix by a primal vector.
+         * @param x primal vector
+         * @return A x
+         */
+        RealVector operate(final RealVector x) {
+            if (singleBlock()) {
+                return blocks[0].operate(x);
+            }
+            final double[] result = new double[rows];
+            forEachStoredEntry((row, column, value) -> result[row] += value * x.getEntry(column));
+            return new ArrayRealVector(result, false);
+        }
+
+        /** Multiply the transpose by a vector of multipliers.
+         * @param y signed multipliers
+         * @return A^T y
+         */
+        RealVector preMultiply(final RealVector y) {
+            if (singleBlock()) {
+                return blocks[0].preMultiply(y);
+            }
+            final double[] result = new double[columns];
+            forEachStoredEntry((row, column, value) -> result[column] += value * y.getEntry(row));
+            return new ArrayRealVector(result, false);
+        }
     }
 
     /**
      * Assemble the structural upper triangle of the regularized KKT matrix.
      * A diagonal entry is retained even when the Hessian diagonal is zero.
      * @param h symmetric Hessian, stored with both triangles
-     * @param at transpose of the constraint matrix, or null for an unconstrained QP
+     * @param a constraint matrix, or null for an unconstrained QP
+     * @param rowMap original to active row indices for polishing, or null for all rows
      * @param sigma positive primal regularization
      * @param negativeDiagonal diagonal of the negative inverse penalty matrix
      * @return upper triangle of the KKT matrix
      */
     static CompressedSparseColumnMatrix kkt(final CompressedSparseColumnMatrix h,
-                                           final CompressedSparseColumnMatrix at,
+                                           final Constraints a, final int[] rowMap,
                                            final double sigma, final RealVector negativeDiagonal) {
         final int n = h.getRowDimension();
-        final int m = at == null ? 0 : at.getColumnDimension();
+        final int m = negativeDiagonal.getDimension();
         final CompressedSparseColumnMatrix.Builder result = CompressedSparseColumnMatrix.builder(n + m, n + m);
         for (int j = 0; j < n; ++j) {
             final int column = j;
@@ -99,11 +137,18 @@ final class ADMMQPMatrices {
             });
             result.add(column, column, h.getEntry(column, column) + sigma);
         }
+        if (a != null) {
+            // Scatter A directly into the upper-right block. Source columns
+            // arrive in increasing order and become row indices in the KKT matrix.
+            a.forEachStoredEntry((row, column, value) -> {
+                final int target = rowMap == null ? row : rowMap[row];
+                if (target >= 0) {
+                    result.add(column, n + target, value);
+                }
+            });
+        }
         for (int j = 0; j < m; ++j) {
-            final int column = j;
-            final int destination = n + j;
-            at.forEachStoredEntry(column, (row, value) -> result.add(row, destination, value));
-            result.add(destination, destination, negativeDiagonal.getEntry(j));
+            result.add(n + j, n + j, negativeDiagonal.getEntry(j));
         }
         return result.build();
     }

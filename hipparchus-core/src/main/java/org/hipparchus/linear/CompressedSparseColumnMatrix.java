@@ -62,6 +62,9 @@ public class CompressedSparseColumnMatrix extends AbstractRealMatrix implements 
     /** Number of stored structural entries. */
     private int size;
 
+    /** Version of the stored entries, including numerical changes. */
+    private long entriesVersion;
+
     /**
      * Create an empty sparse matrix.
      * @param rowDimension number of rows
@@ -289,11 +292,14 @@ public class CompressedSparseColumnMatrix extends AbstractRealMatrix implements 
          * @throws MathIllegalArgumentException if a coordinate occurs more than once
          */
         public CompressedSparseColumnMatrix build() {
+            final CompressedSparseColumnMatrix matrix = new CompressedSparseColumnMatrix(rows, columns, count);
             if (!ordered) {
+                if (scatterOrderedRows(matrix)) {
+                    return matrix;
+                }
                 sortEntries();
                 ordered = true;
             }
-            final CompressedSparseColumnMatrix matrix = new CompressedSparseColumnMatrix(rows, columns, count);
             // Equal coordinates are adjacent after sorting. Empty columns share an offset.
             int k = 0;
             for (int j = 0; j < columns; ++j) {
@@ -306,6 +312,34 @@ public class CompressedSparseColumnMatrix extends AbstractRealMatrix implements 
             System.arraycopy(insertedRows, 0, matrix.rowIndices, 0, count);
             System.arraycopy(insertedValues, 0, matrix.values, 0, count);
             return matrix;
+        }
+
+        /**
+         * Scatter interleaved columns in linear time when rows arrive in
+         * increasing order within each column, as in a transposed block.
+         * @param matrix destination with storage allocated for all entries
+         * @return true if the result is in canonical CSC order
+         */
+        private boolean scatterOrderedRows(final CompressedSparseColumnMatrix matrix) {
+            final int[] offsets = matrix.columnPointers;
+            for (int p = 0; p < count; ++p) {
+                ++offsets[insertedColumns[p] + 1];
+            }
+            for (int j = 0; j < columns; ++j) {
+                offsets[j + 1] += offsets[j];
+            }
+            final int[] next = offsets.clone();
+            for (int p = 0; p < count; ++p) {
+                final int j = insertedColumns[p];
+                final int index = next[j]++;
+                if (index > offsets[j] && insertedRows[p] <= matrix.rowIndices[index - 1]) {
+                    // The general sort path overwrites the entire destination.
+                    return false;
+                }
+                matrix.rowIndices[index] = insertedRows[p];
+                matrix.values[index] = insertedValues[p];
+            }
+            return true;
         }
 
         /** Increase the workspace capacity.
@@ -447,6 +481,18 @@ public class CompressedSparseColumnMatrix extends AbstractRealMatrix implements 
     }
 
     /**
+     * Get the version of the stored coordinates and coefficient values.
+     * Compare versions only on the same matrix instance. An insertion or
+     * a change in a stored value invalidates previously computed numerical
+     * factors, even if the sparsity pattern is unchanged.
+     * @return version of the stored entries
+     * @see #getStructureVersion()
+     */
+    public long getEntriesVersion() {
+        return entriesVersion;
+    }
+
+    /**
      * Get the number of structural entries, including explicitly stored zeros.
      * @return number of stored entries
      */
@@ -532,6 +578,9 @@ public class CompressedSparseColumnMatrix extends AbstractRealMatrix implements 
         final int p = find(row, column);
         if (p >= 0) {
             // Preserve a previously allocated structural entry, even at zero.
+            if (Double.doubleToLongBits(values[p]) != Double.doubleToLongBits(value)) {
+                ++entriesVersion;
+            }
             values[p] = value;
         } else if (value != 0.0) {
             ensureCapacity((long) size + 1);
@@ -541,6 +590,7 @@ public class CompressedSparseColumnMatrix extends AbstractRealMatrix implements 
             rowIndices[insertion] = row;
             values[insertion] = value;
             ++size;
+            ++entriesVersion;
             for (int j = column + 1; j <= columns; ++j) {
                 ++columnPointers[j];
             }

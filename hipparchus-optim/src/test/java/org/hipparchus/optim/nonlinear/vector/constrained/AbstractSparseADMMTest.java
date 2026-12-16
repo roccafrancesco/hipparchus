@@ -35,15 +35,13 @@ public abstract class AbstractSparseADMMTest {
     /** Create the linear-system settings for a KKT test.
      * @param rho initial constraint penalty
      * @param relative relative tolerance
-     * @param gmres whether to allow the second GMRES direction
      * @return configured options
      */
-    private static SparseADMMQPOption kktOptions(final double rho, final double relative, final boolean gmres) {
+    private static SparseADMMQPOption kktOptions(final double rho, final double relative) {
         final SparseADMMQPOption options = new SparseADMMQPOption();
         options.setRho(rho);
         options.setEpsAbs(TOLERANCE);
         options.setEpsRel(relative);
-        options.setGmresEnabled(gmres);
         return options;
     }
 
@@ -78,26 +76,61 @@ public abstract class AbstractSparseADMMTest {
         return new ArrayRealVector(new double[] {-1.0e9, 2.0e9});
     }
 
-    /** Test row concatenation and row selection in compressed sparse column form. */
+    /** View a single constraint block with every row retained. */
+    private static ADMMQPMatrices.Constraints view(final CompressedSparseColumnMatrix a) {
+        final int[] rows = new int[a.getRowDimension()];
+        for (int i = 0; i < rows.length; ++i) {
+            rows[i] = i;
+        }
+        return new ADMMQPMatrices.Constraints(a.getColumnDimension(), new CompressedSparseColumnMatrix[] {a},
+                                              rows, rows.length);
+    }
+
+    /** Test both products on a view of two blocks and a selection of their original rows. */
     @Test
-    protected void testStackAndSelectRows() {
+    protected void testBlockProducts() {
         final CompressedSparseColumnMatrix first = CompressedSparseColumnMatrix.builder(2, 2)
                 .add(0, 0, 2.0).add(1, 1, 3.0).build();
         final CompressedSparseColumnMatrix second = CompressedSparseColumnMatrix.builder(1, 2)
                 .add(0, 0, 4.0).add(0, 1, 5.0).build();
-        final CompressedSparseColumnMatrix stacked = ADMMQPMatrices.stack(2, first, second);
-        assertEquals(3, stacked.getRowDimension());
-        assertEquals(2, stacked.getColumnDimension());
-        assertEquals(2.0, stacked.getEntry(0, 0), 1.0e-14);
-        assertEquals(3.0, stacked.getEntry(1, 1), 1.0e-14);
-        assertEquals(4.0, stacked.getEntry(2, 0), 1.0e-14);
-        assertEquals(5.0, stacked.getEntry(2, 1), 1.0e-14);
-        final CompressedSparseColumnMatrix retained = ADMMQPMatrices.selectRows(stacked,
-                new int[] {0, -1, 1}, 2);
-        assertEquals(2.0, retained.getEntry(0, 0), 1.0e-14);
-        assertEquals(0.0, retained.getEntry(0, 1), 1.0e-14);
-        assertEquals(4.0, retained.getEntry(1, 0), 1.0e-14);
-        assertEquals(5.0, retained.getEntry(1, 1), 1.0e-14);
+        final CompressedSparseColumnMatrix[] blocks = {first, second};
+        final ADMMQPMatrices.Constraints all = new ADMMQPMatrices.Constraints(2, blocks, new int[] {0, 1, 2}, 3);
+        final RealVector x = new ArrayRealVector(new double[] {2.0, -1.0});
+        assertArrayEquals(new double[] {4.0, -3.0, 3.0}, all.operate(x).toArray());
+        assertArrayEquals(new double[] {6.0, 8.0}, all.preMultiply(new ArrayRealVector(3, 1.0)).toArray());
+        final ADMMQPMatrices.Constraints kept = new ADMMQPMatrices.Constraints(2, blocks, new int[] {0, -1, 1}, 2);
+        // A live view reads the original coefficients even with a free row between blocks.
+        second.setEntry(0, 0, 7.0);
+        assertArrayEquals(new double[] {4.0, 9.0}, kept.operate(x).toArray());
+        assertArrayEquals(new double[] {-3.0, -5.0}, kept.preMultiply(x).toArray());
+    }
+
+    /** Check implicit variable bounds after a linear block. */
+    @Test
+    protected void testSingleBlockAndImplicitBounds() {
+        final CompressedSparseColumnMatrix a = constraint();
+        final CompressedSparseColumnMatrix[] blocks = {a};
+        final RealVector x = new ArrayRealVector(new double[] {1.0, 2.0});
+        final ADMMQPMatrices.Constraints free = new ADMMQPMatrices.Constraints(2, blocks, new int[] {0, -1, -1}, 1);
+        assertArrayEquals(a.operate(x).toArray(), free.operate(x).toArray());
+        final ADMMQPMatrices.Constraints bounded =
+                new ADMMQPMatrices.Constraints(2, blocks, new int[] {-1, -1, 0}, 1);
+        assertArrayEquals(new double[] {2.0}, bounded.operate(x).toArray());
+        assertArrayEquals(new double[] {0.0, 3.0}, bounded.preMultiply(new ArrayRealVector(1, 3.0)).toArray());
+    }
+
+    /** Active rows keep their order and the structural diagonal is always present. */
+    @Test
+    protected void testKktWithSelectedRows() {
+        final CompressedSparseColumnMatrix a = CompressedSparseColumnMatrix.builder(3, 2)
+                .add(0, 0, 1.0).add(1, 0, 9.0).add(2, 0, 3.0)
+                .add(0, 1, 2.0).add(1, 1, 8.0).add(2, 1, 0.0).build();
+        final CompressedSparseColumnMatrix kkt = ADMMQPMatrices.kkt(hessian(), view(a), new int[] {0, -1, 1},
+                0.25, new ArrayRealVector(2, -1.0));
+        assertEquals(4, kkt.getColumnDimension());
+        assertEquals(9, kkt.getStoredEntryCount());
+        assertArrayEquals(new double[] {1.0, 2.0, -1.0, 0.0}, kkt.getColumn(2));
+        assertArrayEquals(new double[] {3.0, 0.0, 0.0, -1.0}, kkt.getColumn(3));
     }
 
     /** Test the analytically known upper-triangular KKT coefficients. */
@@ -107,7 +140,7 @@ public abstract class AbstractSparseADMMTest {
                 .add(0, 0, 2.0).add(0, 1, 0.5).add(1, 0, 0.5).build();
         final CompressedSparseColumnMatrix a = CompressedSparseColumnMatrix.builder(1, 2)
                 .add(0, 0, 1.0).add(0, 1, -2.0).build();
-        final CompressedSparseColumnMatrix kkt = ADMMQPMatrices.kkt(h, a.transpose(),
+        final CompressedSparseColumnMatrix kkt = ADMMQPMatrices.kkt(h, view(a), null,
                 0.25, new ArrayRealVector(new double[] {-4.0}));
         assertEquals(3, kkt.getRowDimension());
         assertEquals(3, kkt.getColumnDimension());
@@ -126,7 +159,7 @@ public abstract class AbstractSparseADMMTest {
         final CompressedSparseColumnMatrix h = scalarMatrix(2.0);
         final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, null,
                 new ArrayRealVector(new double[] {-2.0}), new ArrayRealVector(0),
-                new ArrayRealVector(0), kktOptions(1.0, TOLERANCE, false), 0);
+                new ArrayRealVector(0), kktOptions(1.0, TOLERANCE));
         final RealVector next = kkt.iterateUnconstrained(new ArrayRealVector(new double[] {0.0}));
         assertEquals(2.0 / (2.0 + 1.0e-6), next.getEntry(0), 1.0e-10);
         assertEquals(1, kkt.getNumericFactors());
@@ -139,10 +172,9 @@ public abstract class AbstractSparseADMMTest {
         final CompressedSparseColumnMatrix a = scalarMatrix(1.0);
         final RealVector lower = new ArrayRealVector(new double[] {0.0});
         final RealVector upper = new ArrayRealVector(new double[] {2.0});
-        final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, a,
+        final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, view(a),
                 new ArrayRealVector(new double[] {-2.0}), lower, upper,
-                kktOptions(1.0, TOLERANCE, false), 0);
-        assertTrue(kkt.matches(h, a), "Unchanged input not recognized");
+                kktOptions(1.0, TOLERANCE));
         final RealVector zero = new ArrayRealVector(new double[] {0.0});
         final ADMMQPSolution point = kkt.iterate(zero, zero, zero);
         assertEquals(1, point.getX().getDimension());
@@ -160,31 +192,24 @@ public abstract class AbstractSparseADMMTest {
         final CompressedSparseColumnMatrix unit = scalarMatrix(1.0);
         final ADMMQPSolution state = new ADMMQPSolution(new ArrayRealVector(new double[] {0.0}), null,
                 new ArrayRealVector(new double[] {0.0}), new ArrayRealVector(new double[] {0.0}));
-        final SparseADMMFinalPolish.Result result = SparseADMMFinalPolish.polish(unit, unit,
+        final SparseADMMFinalPolish.Result result = SparseADMMFinalPolish.polish(unit, view(unit),
                 new ArrayRealVector(new double[] {0.0}), new ArrayRealVector(new double[] {-1.0}),
                 new ArrayRealVector(new double[] {1.0}), state, 1.0e-8, 1.0e-8, 3);
         assertFalse(result.accepted());
         assertSame(state, result.state());
         assertEquals(0, result.numericFactors());
     }
-    /** Project the previous point with the individual penalty from the previous solve. */
+
+    /** Project the previous point with the current initial penalty and bounds. */
     @Test
-    protected void testProjectionUsesUpdatedPenalty() {
-        final CompressedSparseColumnMatrix h = scalarMatrix(2.0);
-        final CompressedSparseColumnMatrix a = scalarMatrix(1.0);
-        final RealVector q = new ArrayRealVector(1, -4.0);
-        final ArrayRealVector zero = new ArrayRealVector(1);
-        final ArrayRealVector one = new ArrayRealVector(1, 1.0);
-        final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, a, q, zero, one,
-                                                        kktOptions(0.1, 0.0, true), 0);
-        kkt.iterate(zero, zero, zero);
-        kkt.updateIndividualPenalties(1.0e8, SparseADMMQPOption.DEFAULT_RHO_UPDATE_FACTOR);
-        kkt.updateProblem(h, a, q, zero, new ArrayRealVector(1, 4.0),
-                          kktOptions(0.1, 0.0, true));
-        // With the active penalty at 50, the new box contains 1 + 2 / 50.
-        final double z = kkt.projectStart(one, new ArrayRealVector(1, 2.0)).getEntry(0);
-        assertEquals(1.04, z, 1.0e-14);
-        assertEquals(0, kkt.getNumericFactors());
+    protected void testProjectionUsesInitialPenalty() {
+        final RealVector one = new ArrayRealVector(1, 1.0);
+        final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(scalarMatrix(2.0), view(scalarMatrix(1.0)),
+                new ArrayRealVector(1, -4.0), new ArrayRealVector(1), new ArrayRealVector(1, 4.0),
+                kktOptions(0.5, 0.0));
+        assertEquals(3.0, kkt.projectStart(one, one).getEntry(0), 1.0e-14);
+        assertEquals(4.0, kkt.projectStart(one, new ArrayRealVector(1, 2.0)).getEntry(0), 1.0e-14);
+        assertEquals(1, kkt.getNumericFactors());
     }
 
     /** Check the absolute floor for a zero right-hand side in both KKT paths. */
@@ -194,8 +219,8 @@ public abstract class AbstractSparseADMMTest {
             final RealVector zero = new ArrayRealVector(2);
             final RealVector bound = new ArrayRealVector(constrained ? 1 : 0);
             final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(hessian(),
-                    constrained ? constraint() : null, zero, bound, bound,
-                    kktOptions(0.1, TOLERANCE, true), 0);
+                    constrained ? view(constraint()) : null, zero, bound, bound,
+                    kktOptions(0.1, TOLERANCE));
             final RealVector x = constrained ? kkt.iterate(zero, bound, bound).getX() :
                                               kkt.iterateUnconstrained(zero);
             assertTrue(x.getLInfNorm() == 0.0 && kkt.getLinearError() == 0.0,
@@ -204,26 +229,22 @@ public abstract class AbstractSparseADMMTest {
         }
     }
 
-    /** Check that changing tolerance in either direction takes effect without refactorization. */
+    /** Check the relative component of the linear correction threshold. */
     @Test
-    protected void testToleranceChangePreservesFactors() {
+    protected void testRelativeToleranceForRefinement() {
         final CompressedSparseColumnMatrix h = hessian();
         final CompressedSparseColumnMatrix a = constraint();
         final RealVector q = linear();
         final RealVector bound = new ArrayRealVector(1, 1.0e9);
         final RealVector x = new ArrayRealVector(2);
         final RealVector zero = new ArrayRealVector(1);
-        final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, a, q, bound, bound,
-                                                       kktOptions(0.1, 0.0, true), 0);
-        kkt.iterate(x, zero, zero);
-        assertTrue(kkt.getLinearCorrections() > 0, "Absolute correction was not exercised");
         for (final double relative : new double[] {TOLERANCE, 0.0}) {
-            kkt.updateProblem(h, a, q, bound, bound, kktOptions(0.1, relative, true));
+            final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, view(a), q, bound, bound, kktOptions(0.1, relative));
             kkt.iterate(x, zero, zero);
             assertTrue((kkt.getLinearCorrections() == 0) == (relative > 0.0),
                     "Updated relative tolerance was not applied");
-            assertTrue(kkt.getNumericFactors() == 0 && kkt.getFactorFailures() == 0,
-                    "A tolerance change must preserve the existing factors");
+            assertTrue(kkt.getNumericFactors() == 1 && kkt.getFactorFailures() == 0,
+                    "Refinement must reuse the factors within one solve");
         }
     }
 
@@ -245,7 +266,7 @@ public abstract class AbstractSparseADMMTest {
         assertTrue(z.getEntry(0) >= lower.getEntry(0) && z.getEntry(1) <= upper.getEntry(1));
         assertEquals(0.0, 2.0 * x.getEntry(0) + y.getEntry(0) + y.getEntry(1), 1e-9);
         final SparseADMMFinalPolish.Result result = SparseADMMFinalPolish.polish(
-                scalarMatrix(2.0), a, new ArrayRealVector(1), lower, upper, state, 1e-9, 0.0, 3);
+                scalarMatrix(2.0), view(a), new ArrayRealVector(1), lower, upper, state, 1e-9, 0.0, 3);
         assertFalse(result.accepted());
         assertSame(state, result.state());
         assertEquals(1, result.numericFactors());

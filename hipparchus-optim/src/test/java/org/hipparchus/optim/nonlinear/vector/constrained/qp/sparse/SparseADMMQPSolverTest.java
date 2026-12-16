@@ -45,9 +45,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SparseADMMQPSolverTest {
 
     /** Check the bounded-QP API, multipliers, and independent ADMM budget. */
-    private static void bounded(final boolean gmres) {
+    private static void bounded(final boolean refine) {
         final SparseADMMQPOption options = new SparseADMMQPOption();
-        options.setGmresEnabled(gmres);
+        options.setRefineIteration(refine);
         final SparseADMMQPSolver solver = new SparseADMMQPSolver();
         final CompressedSparseColumnMatrix p = new CompressedSparseColumnMatrix(1, 1);
         p.setEntry(0, 0, 2.0);
@@ -200,13 +200,13 @@ class SparseADMMQPSolverTest {
     }
 
     /**
-     * Solve an unconstrained, strictly convex QP in both correction modes.
-     * @param gmres whether the optional GMRES correction is enabled
+     * Solve an unconstrained, strictly convex QP.
+     * @param refine whether to enable iterative refinement
      */
-    private static void unconstrained(final boolean gmres) {
+    private static void unconstrained(final boolean refine) {
         final SparseADMMQPSolver solver = new SparseADMMQPSolver();
         final SparseADMMQPOption options = new SparseADMMQPOption();
-        options.setGmresEnabled(gmres);
+        options.setRefineIteration(refine);
         final CompressedSparseColumnMatrix p = new CompressedSparseColumnMatrix(2, 2);
         p.setEntry(0, 0, 4.0);
         p.setEntry(0, 1, 1.0);
@@ -295,22 +295,22 @@ class SparseADMMQPSolverTest {
     }
 
     @Test
-    void testBoundedWithGmres() {
+    void testBoundedWithRefinement() {
         bounded(true);
     }
 
     @Test
-    void testBoundedWithoutGmres() {
+    void testBoundedWithoutRefinement() {
         bounded(false);
     }
 
     @Test
-    void testUnconstrainedWithGmres() {
+    void testUnconstrainedWithRefinement() {
         unconstrained(true);
     }
 
     @Test
-    void testUnconstrainedWithoutGmres() {
+    void testUnconstrainedWithoutRefinement() {
         unconstrained(false);
     }
 
@@ -347,5 +347,83 @@ class SparseADMMQPSolverTest {
         assertEquals(2.0, free.getX().getEntry(0), 1.0e-9);
         assertEquals(0.0, free.getLambda().getLInfNorm(), 0.0);
         assertEquals(0.0, solver.getLastProjectedPoint().subtract(a.operate(free.getX())).getLInfNorm(), 0.0);
+    }
+
+    /** A two-sided constraint stays one row, even if a separate variable bound is free. */
+    @Test
+    void testMixedFreeAndBoundedRows() {
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(2, 2)
+                .add(0, 0, 2.0).add(1, 1, 2.0).build();
+        final ObjectiveFunction objective = new ObjectiveFunction(new QuadraticFunction(h,
+                new ArrayRealVector(new double[] {-4.0, -6.0}), 0.0));
+        final CompressedSparseColumnMatrix a = CompressedSparseColumnMatrix.builder(2, 2)
+                .add(0, 0, 1.0).add(1, 0, 2.0).add(1, 1, -1.0).build();
+        final double inf = Double.POSITIVE_INFINITY;
+        final LinearBoundedConstraint constraints = new LinearBoundedConstraint(a,
+                new ArrayRealVector(new double[] {0.0, -inf}), new ArrayRealVector(new double[] {1.0, inf}));
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        final LagrangeSolution sol = solver.optimize(objective, constraints,
+                new SimpleBounds(new double[] {-inf, -inf}, new double[] {inf, 1.5}));
+        assertTrue(solver.isConverged());
+        assertEquals(4, sol.getLambda().getDimension());
+        assertEquals(2.0, sol.getLambda().getEntry(0), 3.0e-9);
+        assertEquals(0.0, sol.getLambda().getEntry(1), 0.0);
+        assertEquals(0.0, sol.getLambda().getEntry(2), 0.0);
+        assertEquals(3.0, sol.getLambda().getEntry(3), 3.0e-9);
+        assertEquals(0.5, solver.getLastProjectedPoint().getEntry(1), 3.0e-9);
+        assertEquals(1.0, solver.getLastProjectedPoint().getEntry(2), 3.0e-9);
+    }
+
+    /** Equal coefficient rows can carry distinct bounds and multipliers. */
+    @Test
+    void testRepeatedInputRowsPreserveMultipliers() {
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(1, 1).add(0, 0, 2.0).build();
+        final CompressedSparseColumnMatrix a = CompressedSparseColumnMatrix.builder(2, 1)
+                .add(0, 0, 1.0).add(1, 0, 1.0).build();
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        final LagrangeSolution sol = solver.optimize(
+                new ObjectiveFunction(new QuadraticFunction(h, new ArrayRealVector(1, -4.0), 0.0)),
+                new LinearBoundedConstraint(a, new ArrayRealVector(2), new ArrayRealVector(new double[] {1.0, 1.5})));
+        assertTrue(solver.isConverged());
+        assertEquals(1.0, sol.getX().getEntry(0), 1.0e-9);
+        assertEquals(2, sol.getLambda().getDimension());
+        assertEquals(2.0, sol.getLambda().getEntry(0), 3.0e-9);
+        assertEquals(0.0, sol.getLambda().getEntry(1), 3.0e-9);
+    }
+
+    /** Copying or transposing the constraint matrix would fail this solve. */
+    @Test
+    void testBorrowedConstraintMatrix() {
+        final CompressedSparseColumnMatrix a = new CompressedSparseColumnMatrix(1, 1) {
+            @Override
+            public CompressedSparseColumnMatrix copy() {
+                throw new AssertionError("Unexpected coefficient copy");
+            }
+
+            @Override
+            public CompressedSparseColumnMatrix transpose() {
+                throw new AssertionError("Unexpected explicit transpose");
+            }
+        };
+        a.setEntry(0, 0, 1.0);
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(1, 1).add(0, 0, 2.0).build();
+        final ObjectiveFunction objective = new ObjectiveFunction(new QuadraticFunction(h,
+                new ArrayRealVector(1, -4.0), 0.0));
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setHotStart(true);
+        final LinearBoundedConstraint bounded =
+                new LinearBoundedConstraint(a, new ArrayRealVector(1), new ArrayRealVector(1, 1.0));
+        solver.optimize(objective, bounded, options);
+        assertTrue(solver.isConverged());
+        solver.optimize(objective, bounded, options);
+        assertTrue(solver.isConverged());
+        assertEquals(1, solver.getIterations());
+        a.setEntry(0, 0, 2.0);
+        final LagrangeSolution changed = solver.optimize(objective, bounded, options);
+        assertTrue(solver.isConverged());
+        assertEquals(0.5, changed.getX().getEntry(0), 1.0e-9);
+        final LinearInequalityConstraint lower = new LinearInequalityConstraint(a, new ArrayRealVector(1, 6.0));
+        assertEquals(3.0, solver.optimize(objective, lower, options).getX().getEntry(0), 1.0e-9);
     }
 }

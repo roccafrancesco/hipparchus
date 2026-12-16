@@ -73,7 +73,6 @@ class ADMMQPSparseKKTTest extends AbstractSparseADMMTest {
             assertEquals(error, solver.getLinearResidual(), 0.0);
             assertEquals(attempts, solver.getLinearCorrections());
             assertEquals(0, solver.getAcceptedCorrections());
-            assertEquals(0, solver.getSecondCorrections());
         }
     }
 
@@ -119,20 +118,12 @@ class ADMMQPSparseKKTTest extends AbstractSparseADMMTest {
             solve(solver, h, null, q, null, options, 1);
             assertEquals(limit, solver.getLinearCorrections());
             assertEquals(limit, solver.getAcceptedCorrections());
-            assertEquals(0, solver.getSecondCorrections());
             assertEquals(1, solver.getNumericFactors());
             assertTrue(solver.getLinearResidual() > 0.1 * options.getEpsAbs());
         }
-        options.setGmresEnabled(true);
-        options.setRefineMax(1);
-        solve(solver, h, null, q, null, options, 1);
-        assertEquals(1, solver.getLinearCorrections());
-        assertEquals(0, solver.getSecondCorrections());
         options.setRefineIteration(false);
-        options.setRefineMax(10);
         solve(solver, h, null, q, null, options, 1);
         assertEquals(0, solver.getLinearCorrections());
-        assertEquals(0, solver.getSecondCorrections());
         assertTrue(solver.getLinearResidual() > 0.1 * options.getEpsAbs());
     }
 
@@ -241,7 +232,7 @@ class ADMMQPSparseKKTTest extends AbstractSparseADMMTest {
             options.setEpsAbs(TOLERANCE);
             options.setEpsRel(TOLERANCE);
             options.setHotStart(true);
-            options.setPolishing(false);
+            options.setPolish(false);
             final SparseADMMQPSolver solver = new SparseADMMQPSolver();
             LagrangeSolution solution = solve(solver, h, a, q, bound, options, 50000);
             assertTrue(solver.isConverged(), "Scaled QP did not converge: " + solver.getTerminationStatus());
@@ -249,12 +240,12 @@ class ADMMQPSparseKKTTest extends AbstractSparseADMMTest {
             if (constrained) {
                 options.setEpsRel(1.0e-12);
                 solution = solve(solver, h, a, q, bound, options, 50000);
-                assertTrue(solver.isConverged() && solver.isFactorizationReused() &&
-                        solver.getNumericFactors() == 0, "Relative hot start must retain its factors");
+                assertTrue(solver.isConverged());
+                assertEquals(1 + solver.getPenaltyUpdates(), solver.getNumericFactors());
                 certify(h, a, q, bound, solution, 1.0e-12);
                 options.setEpsRel(0.0);
                 solve(solver, h, a, q, bound, options, 1);
-                assertTrue(solver.isFactorizationReused() && solver.getNumericFactors() == 0 &&
+                assertTrue(solver.getNumericFactors() == 1 &&
                         solver.getLinearCorrections() > 0,
                         "A public hot start must forward the changed KKT tolerance");
             }

@@ -108,7 +108,7 @@ final class SparseADMMFinalPolish {
      * @return retained state and polishing diagnostics
      */
     static Result polish(final CompressedSparseColumnMatrix h,
-                         final CompressedSparseColumnMatrix a,
+                         final ADMMQPMatrices.Constraints a,
                          final RealVector q, final RealVector lower, final RealVector upper,
                          final ADMMQPSolution state, final double epsAbs, final double epsRel,
                          final int refinementIterations) {
@@ -145,7 +145,6 @@ final class SparseADMMFinalPolish {
             return new Result(state, before.primal(), before.dual(), 0, 0, 0, false);
         }
 
-        final CompressedSparseColumnMatrix active = ADMMQPMatrices.selectRows(a, rowMap, activeCount);
         final RealVector rhs = new ArrayRealVector(n + activeCount);
         for (int i = 0; i < n; ++i) {
             rhs.setEntry(i, -q.getEntry(i));
@@ -153,7 +152,7 @@ final class SparseADMMFinalPolish {
         for (int i = 0; i < activeCount; ++i) {
             rhs.setEntry(n + i, activeBounds[i]);
         }
-        final CompressedSparseColumnMatrix kkt = ADMMQPMatrices.kkt(h, active.transpose(), DELTA,
+        final CompressedSparseColumnMatrix kkt = ADMMQPMatrices.kkt(h, a, rowMap, DELTA,
                 new ArrayRealVector(activeCount, -DELTA));
         final SparseQuasiDefiniteLDLDecomposition.Factorization factors;
         try {
@@ -167,11 +166,8 @@ final class SparseADMMFinalPolish {
 
         RealVector solution = factors.solve(rhs);
         for (int iteration = 0; iteration < refinementIterations; ++iteration) {
-            final RealVector primal = solution.getSubVector(0, n);
-            final RealVector multipliers = solution.getSubVector(n, activeCount);
-            // Correct the unregularized KKT equations with the same regularized factors.
-            final RealVector product = h.operate(primal).add(active.preMultiply(multipliers))
-                                        .append(active.operate(primal));
+            // Apply the original active-set equations without materializing a submatrix.
+            final RealVector product = activeProduct(h, a, rowMap, solution);
             solution = solution.add(factors.solve(rhs.subtract(product)));
         }
 
@@ -206,6 +202,34 @@ final class SparseADMMFinalPolish {
     }
 
     /**
+     * Multiply by the unregularized KKT matrix on the active rows.
+     * Accumulate the two constraint products in one pass over the CSC entries.
+     * @param h Hessian
+     * @param a constraint matrix
+     * @param rowMap active row indices, or -1 for inactive rows
+     * @param solution concatenated primal variables and active multipliers
+     * @return concatenated stationarity and active constraint products
+     */
+    private static RealVector activeProduct(final CompressedSparseColumnMatrix h,
+                                            final ADMMQPMatrices.Constraints a,
+                                            final int[] rowMap, final RealVector solution) {
+        final int n = h.getRowDimension();
+        final RealVector hx = h.operate(solution.getSubVector(0, n));
+        final double[] product = new double[solution.getDimension()];
+        a.forEachStoredEntry((row, column, value) -> {
+            final int active = rowMap[row];
+            if (active >= 0) {
+                product[column] += value * solution.getEntry(n + active);
+                product[n + active] += value * solution.getEntry(column);
+            }
+        });
+        for (int i = 0; i < n; ++i) {
+            product[i] = hx.getEntry(i) + product[i];
+        }
+        return new ArrayRealVector(product, false);
+    }
+
+    /**
      * Evaluate the original QP residuals without modifying the supplied vectors.
      * @param h symmetric Hessian
      * @param a constraint matrix
@@ -216,7 +240,7 @@ final class SparseADMMFinalPolish {
      * @return finite residuals, or null if a value is non-finite
      */
     private static Residuals residuals(final CompressedSparseColumnMatrix h,
-                                      final CompressedSparseColumnMatrix a, final RealVector q,
+                                      final ADMMQPMatrices.Constraints a, final RealVector q,
                                       final RealVector lower, final RealVector upper,
                                       final ADMMQPSolution state) {
         if (!isFinite(state.getX()) || !isFinite(state.getLambda()) || !isFinite(state.getZ())) {

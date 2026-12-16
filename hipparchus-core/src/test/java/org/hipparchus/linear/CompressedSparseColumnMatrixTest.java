@@ -33,6 +33,40 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Tests for compressed sparse column storage and arithmetic. */
 class CompressedSparseColumnMatrixTest {
 
+    @Test
+    void testEntryVersion() {
+        final CompressedSparseColumnMatrix a = new CompressedSparseColumnMatrix(2, 2);
+        final long empty = a.getEntriesVersion();
+        a.setEntry(0, 0, 1.0);
+        final long inserted = a.getEntriesVersion();
+        assertTrue(inserted != empty);
+        final long pattern = a.getStructureVersion();
+        a.setEntry(0, 0, 1.0);
+        a.setEntry(0, 1, 0.0);
+        assertEquals(inserted, a.getEntriesVersion());
+        a.addToEntry(0, 0, -1.0);
+        final long changed = a.getEntriesVersion();
+        assertTrue(changed != inserted);
+        a.setEntry(0, 0, -0.0);
+        assertTrue(a.getEntriesVersion() != changed);
+        assertEquals(pattern, a.getStructureVersion());
+    }
+
+    @Test
+    void testInterleavedColumns() {
+        final CompressedSparseColumnMatrix.Builder builder = CompressedSparseColumnMatrix.builder(4, 4)
+                .add(0, 3, 2.0).add(1, 0, 4.0).add(2, 3, 0.0).add(3, 0, 5.0);
+        final CompressedSparseColumnMatrix first = builder.build();
+        assertArrayEquals(new int[] {0, 2, 2, 2, 4}, first.getColumnPointers());
+        assertArrayEquals(new int[] {1, 3, 0, 2}, first.getRowIndices());
+        assertArrayEquals(new double[] {4.0, 5.0, 2.0, 0.0}, first.getValues());
+        builder.add(0, 0, 7.0);
+        assertArrayEquals(new int[] {0, 1, 3, 0, 2}, builder.build().getRowIndices());
+        assertEquals(4, first.getStoredEntryCount());
+        builder.add(2, 3, 6.0);
+        assertThrows(MathIllegalArgumentException.class, () -> builder.build());
+    }
+
     /** Check rectangular dense conversion, empty columns and non-finite entries. */
     @Test
     void testDenseConversion() {

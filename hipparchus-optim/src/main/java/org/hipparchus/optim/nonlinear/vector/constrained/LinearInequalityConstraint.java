@@ -60,6 +60,13 @@ public class LinearInequalityConstraint extends InequalityConstraint implements 
         return a.operate(x);
     }
 
+    /** Borrow the coefficients for read-only access by solvers in this package.
+     * @return coefficient matrix
+     */
+    RealMatrix getA() {
+        return a;
+    }
+
     @Override
     public RealMatrix jacobian(RealVector x) {
         return a.copy();

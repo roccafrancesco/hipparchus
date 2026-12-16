@@ -62,7 +62,7 @@ class SparseADMMPolishingTest {
         final SparseADMMQPOption options = new SparseADMMQPOption();
         options.setEpsAbs(1.0e-9);
         options.setEpsRel(1.0e-9);
-        options.setPolishing(polishing);
+        options.setPolish(polishing);
         return options;
     }
 
@@ -233,7 +233,6 @@ class SparseADMMPolishingTest {
         final PolishValidationData.Problem problem = scalar(0.0, 1.0);
         final SparseADMMQPOption options = options(true);
         options.setRefineIteration(false);
-        options.setGmresEnabled(true);
         final ObjectiveFunction objective = new ObjectiveFunction(new QuadraticFunction(problem.h(), problem.q(), 0.0));
         final LinearBoundedConstraint bounds = new LinearBoundedConstraint(problem.a(), problem.lower(), problem.upper());
         for (final int limit : new int[] {1, 2, 5}) {
@@ -243,16 +242,15 @@ class SparseADMMPolishingTest {
                 final SparseADMMQPSolver solver = new SparseADMMQPSolver();
                 solver.optimize(objective, bounds, options);
                 assertTrue(solver.isConverged());
-                assertEquals(0, solver.getSecondCorrections());
-                assertEquals(enabled ? 1 + limit : 0,
-                             solver.getLinearCorrections());
+                // One active-set solve followed by exactly the requested corrections.
+                assertEquals(enabled ? 1 + limit : 0, solver.getLinearCorrections());
             }
         }
     }
 
-    /** Check retained factors, changed bounds and ownership after an accepted polished solution. */
+    /** Check the starting point, changed bounds and ownership after an accepted polished solution. */
     @Test
-    void testReuseFactorsAfterPolishing() {
+    void testHotStartAfterPolishing() {
         final PolishValidationData.Problem problem = scalar(0.0, 1.0);
         final SparseADMMQPOption options = options(true);
         options.setHotStart(true);
@@ -265,19 +263,17 @@ class SparseADMMPolishingTest {
         baseline.optimize(objective, bounds, baselineOptions);
         final LagrangeSolution first = solver.optimize(objective, bounds, options);
         acceptedPolish(baseline, solver);
-        assertTrue(!solver.isFactorizationReused(), "First hot-start call has invalid state");
         first.getX().setEntry(0, Double.NaN);
         first.getLambda().setEntry(0, Double.NaN);
         solver.getLastProjectedPoint().setEntry(0, Double.NaN);
         final LagrangeSolution repeated = solver.optimize(objective, bounds, options);
-        assertTrue(solver.isConverged() && solver.isFactorizationReused() && solver.getIterations() == 1 &&
-                solver.getColdRestarts() == 0, "Retained factors or state were not reusable");
+        assertTrue(solver.isConverged() && solver.getIterations() == 1,
+                "The polished primal point and multipliers should solve the repeated problem");
         assertEquals(1.0, repeated.getX().getEntry(0), 1e-9);
         assertEquals(2.0, repeated.getLambda().getEntry(0), 3e-9);
         final LagrangeSolution changed = solver.optimize(objective,
                 new LinearBoundedConstraint(problem.a(), problem.lower(), new ArrayRealVector(1, 0.75)), options);
-        assertTrue(solver.isConverged() && solver.isFactorizationReused() && solver.getColdRestarts() == 0,
-                "Changed bounds invalidated otherwise reusable factors");
+        assertTrue(solver.isConverged(), "The hot start failed after a bound change");
         assertEquals(0.75, changed.getX().getEntry(0), 1e-9);
         assertEquals(2.5, changed.getLambda().getEntry(0), 3e-9);
         final PolishValidationData.Problem updated = new PolishValidationData.Problem("HOT_UPDATED", problem.h(),

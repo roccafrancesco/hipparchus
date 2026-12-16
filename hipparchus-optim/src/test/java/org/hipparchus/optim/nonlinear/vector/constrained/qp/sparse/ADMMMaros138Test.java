@@ -29,10 +29,6 @@ class ADMMMaros138Test {
     @Test
     void testMaros138() {
         Assumptions.assumeFalse(Boolean.getBoolean("qp.sparse.skip138"), "Benchmark disabled");
-        final SparseADMMQPOption option = new SparseADMMQPOption();
-        option.setEpsAbs(1.0e-9);
-        option.setEpsRel(1.0e-12);
-        option.setRhoUpdateFactor(SparseADMMQPOption.DEFAULT_RHO_UPDATE_FACTOR);
-        ADMMMarosBenchmark.run(138, Set.of(), option);
+        ADMMMarosBenchmark.run(138, Set.of(), new SparseADMMQPOption());
     }
 }
