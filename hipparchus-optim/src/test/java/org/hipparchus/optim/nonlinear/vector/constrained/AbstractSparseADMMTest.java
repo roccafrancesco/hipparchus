@@ -32,6 +32,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Tests of the package-private sparse ADMM matrix, KKT and polishing operations. */
 public abstract class AbstractSparseADMMTest {
 
+    /** Create the linear-system settings for a KKT test.
+     * @param rho initial constraint penalty
+     * @param relative relative tolerance
+     * @param gmres whether to allow the second GMRES direction
+     * @return configured options
+     */
+    private static SparseADMMQPOption kktOptions(final double rho, final double relative, final boolean gmres) {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setRho(rho);
+        options.setEpsAbs(TOLERANCE);
+        options.setEpsRel(relative);
+        options.setGmresEnabled(gmres);
+        return options;
+    }
+
     /** Build a one-dimensional sparse operator. */
     private static CompressedSparseColumnMatrix scalarMatrix(final double value) {
         return CompressedSparseColumnMatrix.builder(1, 1).add(0, 0, value).build();
@@ -111,7 +126,7 @@ public abstract class AbstractSparseADMMTest {
         final CompressedSparseColumnMatrix h = scalarMatrix(2.0);
         final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, null,
                 new ArrayRealVector(new double[] {-2.0}), new ArrayRealVector(0),
-                new ArrayRealVector(0), 1.0, 1.0e-6, 1.0e-9, 1.0e-9, false, 0);
+                new ArrayRealVector(0), kktOptions(1.0, TOLERANCE, false), 0);
         final RealVector next = kkt.iterateUnconstrained(new ArrayRealVector(new double[] {0.0}));
         assertEquals(2.0 / (2.0 + 1.0e-6), next.getEntry(0), 1.0e-10);
         assertEquals(1, kkt.getNumericFactors());
@@ -126,7 +141,7 @@ public abstract class AbstractSparseADMMTest {
         final RealVector upper = new ArrayRealVector(new double[] {2.0});
         final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, a,
                 new ArrayRealVector(new double[] {-2.0}), lower, upper,
-                1.0, 1.0e-6, 1.0e-9, 1.0e-9, false, 0);
+                kktOptions(1.0, TOLERANCE, false), 0);
         assertTrue(kkt.matches(h, a), "Unchanged input not recognized");
         final RealVector zero = new ArrayRealVector(new double[] {0.0});
         final ADMMQPSolution point = kkt.iterate(zero, zero, zero);
@@ -161,11 +176,11 @@ public abstract class AbstractSparseADMMTest {
         final ArrayRealVector zero = new ArrayRealVector(1);
         final ArrayRealVector one = new ArrayRealVector(1, 1.0);
         final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, a, q, zero, one,
-                                                        0.1, 1.0e-6, 1.0e-9, 0.0, true, 0);
+                                                        kktOptions(0.1, 0.0, true), 0);
         kkt.iterate(zero, zero, zero);
         kkt.updateIndividualPenalties(1.0e8, SparseADMMQPOption.DEFAULT_RHO_UPDATE_FACTOR);
         kkt.updateProblem(h, a, q, zero, new ArrayRealVector(1, 4.0),
-                          1.0e-9, 0.0, true);
+                          kktOptions(0.1, 0.0, true));
         // With the active penalty at 50, the new box contains 1 + 2 / 50.
         final double z = kkt.projectStart(one, new ArrayRealVector(1, 2.0)).getEntry(0);
         assertEquals(1.04, z, 1.0e-14);
@@ -180,7 +195,7 @@ public abstract class AbstractSparseADMMTest {
             final RealVector bound = new ArrayRealVector(constrained ? 1 : 0);
             final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(hessian(),
                     constrained ? constraint() : null, zero, bound, bound,
-                    0.1, 1.0e-6, TOLERANCE, TOLERANCE, true, 0);
+                    kktOptions(0.1, TOLERANCE, true), 0);
             final RealVector x = constrained ? kkt.iterate(zero, bound, bound).getX() :
                                               kkt.iterateUnconstrained(zero);
             assertTrue(x.getLInfNorm() == 0.0 && kkt.getLinearError() == 0.0,
@@ -199,11 +214,11 @@ public abstract class AbstractSparseADMMTest {
         final RealVector x = new ArrayRealVector(2);
         final RealVector zero = new ArrayRealVector(1);
         final ADMMQPSparseKKT kkt = new ADMMQPSparseKKT(h, a, q, bound, bound,
-                                                       0.1, 1.0e-6, TOLERANCE, 0.0, true, 0);
+                                                       kktOptions(0.1, 0.0, true), 0);
         kkt.iterate(x, zero, zero);
         assertTrue(kkt.getLinearCorrections() > 0, "Absolute correction was not exercised");
         for (final double relative : new double[] {TOLERANCE, 0.0}) {
-            kkt.updateProblem(h, a, q, bound, bound, TOLERANCE, relative, true);
+            kkt.updateProblem(h, a, q, bound, bound, kktOptions(0.1, relative, true));
             kkt.iterate(x, zero, zero);
             assertTrue((kkt.getLinearCorrections() == 0) == (relative > 0.0),
                     "Updated relative tolerance was not applied");

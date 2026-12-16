@@ -109,6 +109,22 @@ class ADMMQPHotStartTest {
         solve(1.0, true);
     }
 
+    /** Changes to the initial penalty invalidate factors, changes to refinement do not. */
+    @Test
+    void testPenaltyAndRefinementOnHotStart() {
+        options.setHotStart(true);
+        solve(1.0, false);
+        options.setRefineIteration(false);
+        solve(1.0, true);
+        assertEquals(0, solver.getLinearCorrections());
+        options.setRho(1.0);
+        solve(1.0, false);
+        options.setRefineMax(1);
+        options.setRefineIteration(true);
+        solve(1.0, true);
+        assertTrue(solver.getLinearCorrections() <= solver.getIterations());
+    }
+
     /** Swap two identical rows so the reduced matrix stays unchanged while the free row moves. */
     @Test
     void testInvalidateCacheWhenFreeRowsMove() {

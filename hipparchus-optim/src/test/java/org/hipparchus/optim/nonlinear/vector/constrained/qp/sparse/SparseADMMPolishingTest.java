@@ -227,6 +227,29 @@ class SparseADMMPolishingTest {
         assertEquals(0.0, free.solution().getLambda().getLInfNorm(), 0.0);
     }
 
+    /** Polishing uses its own correction budget even when ADMM refinement is disabled. */
+    @Test
+    void testIndependentPolishLimit() {
+        final PolishValidationData.Problem problem = scalar(0.0, 1.0);
+        final SparseADMMQPOption options = options(true);
+        options.setRefineIteration(false);
+        options.setGmresEnabled(true);
+        final ObjectiveFunction objective = new ObjectiveFunction(new QuadraticFunction(problem.h(), problem.q(), 0.0));
+        final LinearBoundedConstraint bounds = new LinearBoundedConstraint(problem.a(), problem.lower(), problem.upper());
+        for (final int limit : new int[] {1, 2, 5}) {
+            options.setPolishMax(limit);
+            for (final boolean enabled : new boolean[] {false, true}) {
+                options.setPolish(enabled);
+                final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+                solver.optimize(objective, bounds, options);
+                assertTrue(solver.isConverged());
+                assertEquals(0, solver.getSecondCorrections());
+                assertEquals(enabled ? 1 + limit : 0,
+                             solver.getLinearCorrections());
+            }
+        }
+    }
+
     /** Check retained factors, changed bounds and ownership after an accepted polished solution. */
     @Test
     void testReuseFactorsAfterPolishing() {

@@ -30,6 +30,15 @@ import org.hipparchus.optim.OptimizationData;
  */
 public class SparseADMMQPOption implements OptimizationData {
 
+    /** Default flag for iterative refinement of the ADMM linear systems. */
+    public static final boolean DEFAULT_REFINE_ITERATION = true;
+
+    /** Maximum number of correction solves per ADMM right-hand side by default. */
+    public static final int DEFAULT_REFINE_MAX = 10;
+
+    /** Initial penalty shared by all constraint rows by default. */
+    public static final double DEFAULT_RHO = 0.1;
+
     /** Default absolute convergence tolerance. */
     public static final double DEFAULT_EPS_ABS = 1.0e-9;
 
@@ -67,10 +76,25 @@ public class SparseADMMQPOption implements OptimizationData {
     public static final int DEFAULT_MAX_RHO_ITERATION = Integer.MAX_VALUE;
 
     /** Default flag for optional solution polishing after convergence. */
-    public static final boolean DEFAULT_POLISHING = true;
+    public static final boolean DEFAULT_POLISH = true;
+
+    /** Default value of the polishing flag. */
+    public static final boolean DEFAULT_POLISHING = DEFAULT_POLISH;
+
+    /** Default number of corrections after the initial polishing solve. */
+    public static final int DEFAULT_POLISH_MAX = 3;
 
     /** Default number of iterative refinement steps in the polishing solve. */
-    public static final int DEFAULT_POLISHING_ITERATION = 3;
+    public static final int DEFAULT_POLISHING_ITERATION = DEFAULT_POLISH_MAX;
+
+    /** Whether to refine the ADMM linear systems. */
+    private boolean refineIteration;
+
+    /** Limit on correction solves per ADMM right-hand side. */
+    private int refineMax;
+
+    /** Initial penalty shared by all constraint rows. */
+    private double rho;
 
     /** Absolute convergence tolerance. */
     private double epsAbs;
@@ -79,7 +103,7 @@ public class SparseADMMQPOption implements OptimizationData {
     private double epsRel;
 
     /** Whether the optional second-direction GMRES correction is enabled. */
-    private boolean gmresEnabled = true;
+    private boolean gmresEnabled;
 
     /** Whether to retain the solved constrained QP for the next call. */
     private boolean hotStart;
@@ -123,6 +147,9 @@ public class SparseADMMQPOption implements OptimizationData {
     /** Construct options with default values.
      */
     public SparseADMMQPOption() {
+        refineIteration    = DEFAULT_REFINE_ITERATION;
+        refineMax          = DEFAULT_REFINE_MAX;
+        rho                = DEFAULT_RHO;
         epsAbs             = DEFAULT_EPS_ABS;
         epsRel             = DEFAULT_EPS_REL;
         epsInfeasible      = DEFAULT_EPS_INFEASIBLE;
@@ -135,8 +162,67 @@ public class SparseADMMQPOption implements OptimizationData {
         rhoMax             = DEFAULT_RHO_MAX;
         rhoMin             = DEFAULT_RHO_MIN;
         maxRhoIteration    = DEFAULT_MAX_RHO_ITERATION;
-        polishing          = DEFAULT_POLISHING;
+        polishing          = DEFAULT_POLISH;
         polishingIteration = DEFAULT_POLISHING_ITERATION;
+    }
+
+    /** Enable or disable iterative refinement of the ADMM linear systems.
+     * Disabling it also suppresses GMRES. The linear residual is always
+     * measured, and final polishing is controlled independently.
+     * @param enabled whether to attempt correction solves
+     */
+    public void setRefineIteration(final boolean enabled) {
+        refineIteration = enabled;
+    }
+
+    /** Check whether ADMM linear solves may be refined.
+     * @return true if iterative refinement is enabled
+     */
+    public boolean isRefineIteration() {
+        return refineIteration;
+    }
+
+    /** Set the maximum number of correction solves for each ADMM right-hand side.
+     * The direct solve does not count towards this limit. A trial is retained
+     * only if its residual norm decreases strictly.
+     * @param maximum positive correction limit
+     * @throws MathIllegalArgumentException if the limit is less than one
+     */
+    public void setRefineMax(final int maximum) {
+        if (maximum < 1) {
+            throw new MathIllegalArgumentException(LocalizedCoreFormats.NUMBER_TOO_SMALL, maximum, 1);
+        }
+        refineMax = maximum;
+    }
+
+    /** Get the configured correction limit, even when refinement is disabled.
+     * @return maximum number of correction solves per ADMM right-hand side
+     */
+    public int getRefineMax() {
+        return refineMax;
+    }
+
+    /** Set the common initial penalty for all constraints.
+     * A cold start initializes the penalty matrix to rho times the identity.
+     * Individual penalties may subsequently evolve if adaptation is enabled.
+     * @param rho positive finite penalty with a finite reciprocal
+     * @throws MathIllegalArgumentException if the penalty is invalid
+     * @see #setUpdateRho(boolean)
+     * @see #setRhoUpdateFactor(double)
+     */
+    public void setRho(final double rho) {
+        if (!(rho > 0.0) || !Double.isFinite(rho) || !Double.isFinite(1.0 / rho)) {
+            throw new MathIllegalArgumentException(LocalizedCoreFormats.SIMPLE_MESSAGE,
+                                                   "Invalid initial penalty");
+        }
+        this.rho = rho;
+    }
+
+    /** Get the initial penalty shared by all constraints.
+     * @return initial penalty before any individual updates
+     */
+    public double getRho() {
+        return rho;
     }
 
     /** Set the infeasibility tolerance option. The optimizer requires the default value.
@@ -155,8 +241,13 @@ public class SparseADMMQPOption implements OptimizationData {
 
     /** Set the initial proximal regularization parameter.
      * @param sigma positive finite proximal regularization parameter
+     * @throws MathIllegalArgumentException if the parameter is invalid
      */
     public void setSigma(final double sigma) {
+        if (!(sigma > 0.0) || !Double.isFinite(sigma)) {
+            throw new MathIllegalArgumentException(LocalizedCoreFormats.SIMPLE_MESSAGE,
+                                                   "Invalid proximal regularization");
+        }
         this.sigma = sigma;
     }
 
@@ -284,6 +375,41 @@ public class SparseADMMQPOption implements OptimizationData {
         return maxRhoIteration;
     }
 
+    /** Enable or disable final active-set polishing independently of ADMM refinement.
+     * @param enabled whether to attempt polishing after convergence
+     */
+    public void setPolish(final boolean enabled) {
+        polishing = enabled;
+    }
+
+    /** Check whether to attempt final active-set polishing.
+     * @return true if polishing is enabled
+     */
+    public boolean isPolish() {
+        return polishing;
+    }
+
+    /** Set the correction limit for the final active-set solve.
+     * The initial solve is separate from these corrections. All solves
+     * use the same sparse factors.
+     * @param maximum positive correction limit
+     * @throws MathIllegalArgumentException if the limit is less than one
+     */
+    public void setPolishMax(final int maximum) {
+        if (maximum < 1) {
+            throw new MathIllegalArgumentException(LocalizedCoreFormats.NUMBER_TOO_SMALL, maximum, 1);
+        }
+        polishingIteration = maximum;
+    }
+
+    /** Get the correction limit for the final active-set solve.
+     * @return number of corrections following the initial solve
+     * @see #setPolishingIteration(int)
+     */
+    public int getPolishMax() {
+        return polishingIteration;
+    }
+
     /**
      * Enable or disable final active-set polishing after ADMM convergence.
      * A candidate is retained only if it preserves the original QP tolerances
@@ -291,14 +417,14 @@ public class SparseADMMQPOption implements OptimizationData {
      * @param polishing whether to attempt polishing after a SOLVED termination
      */
     public void setPolishing(final boolean polishing) {
-        this.polishing = polishing;
+        setPolish(polishing);
     }
 
     /** Get the solution polishing flag.
      * @return true if final polishing is enabled
      */
     public boolean isPolishing() {
-        return polishing;
+        return isPolish();
     }
 
     /** Set the number of refinement steps in the final polishing solve.
@@ -318,7 +444,7 @@ public class SparseADMMQPOption implements OptimizationData {
      * @return nonnegative number of correction solves
      */
     public int getPolishIteration() {
-        return polishingIteration;
+        return getPolishMax();
     }
 
     /**
@@ -376,8 +502,11 @@ public class SparseADMMQPOption implements OptimizationData {
     }
 
     /**
-     * Enable or disable the optional second-direction correction. The
-     * ordinary linear correction and compensated residuals remain active.
+     * Select the refinement strategy for the ADMM linear systems.
+     * When refinement is enabled, the default strategy uses successive LDL
+     * corrections. GMRES uses one LDL correction and an optional second
+     * direction when the limit permits it. This setting has no effect when
+     * refinement is disabled and does not affect final polishing.
      * @param enabled whether to use GMRES(2) if the first correction is insufficient
      */
     public void setGmresEnabled(final boolean enabled) {

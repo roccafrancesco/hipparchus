@@ -69,6 +69,8 @@ final class ADMMQPSparseKKT {
     private final CompressedSparseColumnMatrix originalH;
     /** Original constraint coefficients for refinement and problem compatibility checks. */
     private final CompressedSparseColumnMatrix originalA;
+    /** Maximum number of correction solves per right-hand side, zero when disabled. */
+    private int refineMax;
     /** Optional second-direction correction switch. */
     private boolean gmresEnabled;
     /** Absolute tolerance used by the linear correction criterion. */
@@ -102,26 +104,21 @@ final class ADMMQPSparseKKT {
      * @param linear linear objective coefficient
      * @param lower lower constraint bounds
      * @param upper upper constraint bounds
-     * @param rho initial penalty
-     * @param regularization initial positive primal regularization
-     * @param epsAbs absolute QP tolerance
-     * @param epsRel relative QP tolerance
-     * @param gmres whether the optional GMRES second direction is enabled
+     * @param settings initial penalty, regularization and refinement settings
      * @param failures number of failed factorizations already recorded in this optimization
      */
     ADMMQPSparseKKT(final CompressedSparseColumnMatrix h, final CompressedSparseColumnMatrix a,
                    final RealVector linear, final RealVector lower, final RealVector upper,
-                   final double rho, final double regularization,
-                   final double epsAbs, final double epsRel, final boolean gmres, final int failures) {
+                   final SparseADMMQPOption settings, final int failures) {
         constraintCount = a == null ? 0 : a.getRowDimension();
-        sigma = regularization;
-        updateProblem(h, a, linear, lower, upper, epsAbs, epsRel, gmres);
+        sigma = settings.getSigma();
+        updateProblem(h, a, linear, lower, upper, settings);
         factorFailures = failures;
         originalH = H.copy();
         originalA = A == null ? null : A.copy();
         activeRows = new boolean[constraintCount];
         if (constraintCount > 0) {
-            createPenaltyMatrix(rho);
+            createPenaltyMatrix(settings.getRho());
         }
         decomposer = new SparseQuasiDefiniteLDLDecomposer(true);
         kkt = createKkt();
@@ -149,21 +146,20 @@ final class ADMMQPSparseKKT {
      * @param linear linear objective coefficient
      * @param lower lower bounds
      * @param upper upper bounds
-     * @param epsAbs absolute tolerance
-     * @param epsRel relative tolerance
-     * @param gmres whether to enable the second correction
+     * @param settings tolerances and refinement settings for this solve
      */
     void updateProblem(final CompressedSparseColumnMatrix h, final CompressedSparseColumnMatrix a,
                        final RealVector linear, final RealVector lower, final RealVector upper,
-                       final double epsAbs, final double epsRel, final boolean gmres) {
+                       final SparseADMMQPOption settings) {
         H = h;
         A = a;
         q = linear.copy();
         lb = lower;
         ub = upper;
-        this.epsAbs = epsAbs;
-        this.epsRel = epsRel;
-        gmresEnabled = gmres;
+        epsAbs = settings.getEpsAbs();
+        epsRel = settings.getEpsRel();
+        refineMax = settings.isRefineIteration() ? settings.getRefineMax() : 0;
+        gmresEnabled = settings.isGmresEnabled() && refineMax >= 2;
         numericFactors = 0;
         factorFailures = 0;
         linearCorrections = 0;
@@ -527,8 +523,12 @@ final class ADMMQPSparseKKT {
 
     /**
      * Solve the KKT system and refine its numerical residual.
-     * The correction threshold is 0.1 times the larger absolute or relative
-     * tolerance, measured using the infinity norm.
+     * The correction threshold is 0.1 times the maximum of the absolute
+     * tolerance and the relative tolerance times the infinity norm of the
+     * right-hand side. Iterative refinement reuses the current LDL factors
+     * and retains only strict decreases of the compensated residual norm.
+     * With GMRES enabled, a single LDL correction supplies the first
+     * direction and a second direction is considered if needed.
      * @param rhs KKT right-hand side
      * @return corrected solution
      */
@@ -539,24 +539,25 @@ final class ADMMQPSparseKKT {
         RealVector solution = dsX.solve(rhs);
 
         // Measure the actual linear equation error, not the ADMM residual.
-        final RealVector precise = accurateKktResidual(solution, rhs);
-        linearError = precise.getLInfNorm();
-        // Apply iterative refinement to the linear system.
-        if (linearError > correctionThreshold && Double.isFinite(linearError)) {
+        RealVector residual = accurateKktResidual(solution, rhs);
+        linearError = residual.getLInfNorm();
+        for (int i = 0; i < refineMax && linearError > correctionThreshold &&
+                        Double.isFinite(linearError); ++i) {
             final RealVector base = solution;
             ++linearCorrections;
-            final RealVector correction = dsX.solve(precise.mapMultiply(-1.0));
+            final RealVector correction = dsX.solve(residual.mapMultiply(-1.0));
             final RealVector trial = solution.add(correction);
-            final RealVector preciseTrial = accurateKktResidual(trial, rhs);
-            final double trialLinear = preciseTrial.getLInfNorm();
-            if (trialLinear < linearError) {
+            final RealVector trialResidual = accurateKktResidual(trial, rhs);
+            final double trialError = trialResidual.getLInfNorm();
+            if (trialError < linearError) {
                 solution = trial;
-                linearError = trialLinear;
+                linearError = trialError;
                 ++acceptedLinearCorrections;
+            } else if (!gmresEnabled) {
+                break;
             }
-            // Optional second correction only if the first is insufficient.
             if (gmresEnabled && linearError > correctionThreshold) {
-                final RealVector gmres = gmresSecond(base, precise, correction);
+                final RealVector gmres = gmresSecond(base, residual, correction);
                 if (gmres != null) {
                     final double error = accurateKktResidual(gmres, rhs).getLInfNorm();
                     if (error < linearError) {
@@ -566,7 +567,9 @@ final class ADMMQPSparseKKT {
                         ++acceptedSecondCorrections;
                     }
                 }
+                break;
             }
+            residual = trialResidual;
         }
         return solution;
     }

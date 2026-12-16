@@ -52,9 +52,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
     /** Default number of ADMM iterations, excluding linear corrections. */
     public static final int DEFAULT_MAX_ITERATIONS = 50000;
 
-    /** Initial penalty for each constraint. */
-    private static final double INITIAL_RHO = 0.1;
-
     /** Initial upper bound on the individual penalties. */
     private static final double INITIAL_BOUND = 1.0e8;
 
@@ -123,8 +120,10 @@ public class SparseADMMQPSolver extends QPOptimizer {
      * @param y signed multipliers before conversion to the public convention
      * @param rows original to effective row map
      * @param sigma configured initial regularization
+     * @param rho configured initial penalty before individual updates
      */
-    private record HotStart(ADMMQPSparseKKT kkt, RealVector x, RealVector y, int[] rows, double sigma) { }
+    private record HotStart(ADMMQPSparseKKT kkt, RealVector x, RealVector y, int[] rows,
+                            double sigma, double rho) { }
 
     /** Counters and residuals of the last optimization. */
     private static final class Diagnostics {
@@ -380,8 +379,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
         if (canReuse(previous, problem, rowMap)) {
             stats.reusedFactors = true;
             final ADMMQPSparseKKT kkt = previous.kkt();
-            kkt.updateProblem(problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(),
-                              settings.getEpsAbs(), settings.getEpsRel(), settings.isGmresEnabled());
+            kkt.updateProblem(problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(), settings);
             final RealVector z = kkt.projectStart(previous.x(), previous.y());
             final ADMMQPSolution state = iterateConstrained(kkt, problem,
                     new ADMMQPSolution(previous.x(), null, previous.y(), z), rowMap);
@@ -400,8 +398,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
         final ADMMQPSparseKKT kkt;
         try {
             kkt = new ADMMQPSparseKKT(problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(),
-                                      INITIAL_RHO, settings.getSigma(), settings.getEpsAbs(), settings.getEpsRel(),
-                                      settings.isGmresEnabled(), stats.factorFailures);
+                                      settings, stats.factorFailures);
         } catch (MathIllegalArgumentException ex) {
             status = TerminationStatus.FACTORIZATION_FAILED;
             ++stats.factorFailures;
@@ -419,7 +416,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
      */
     private boolean canReuse(final HotStart previous, final Problem problem, final int[] rowMap) {
         return settings.isHotStart() && previous != null &&
-               previous.sigma() == settings.getSigma() &&
+               previous.sigma() == settings.getSigma() && previous.rho() == settings.getRho() &&
                Arrays.equals(previous.rows(), rowMap) &&
                previous.kkt().matches(problem.h(), problem.a());
     }
@@ -504,7 +501,8 @@ public class SparseADMMQPSolver extends QPOptimizer {
             state = polish(problem, state);
         }
         if (settings.isHotStart() && status == TerminationStatus.SOLVED) {
-            hotStart = new HotStart(kkt, state.getX(), state.getLambda(), rowMap, settings.getSigma());
+            hotStart = new HotStart(kkt, state.getX(), state.getLambda(), rowMap,
+                                    settings.getSigma(), settings.getRho());
         }
         return state;
     }
@@ -518,7 +516,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
     private ADMMQPSolution polish(final Problem problem, final ADMMQPSolution state) {
         final SparseADMMFinalPolish.Result polished = SparseADMMFinalPolish.polish(
                 problem.h(), problem.a(), problem.q(), problem.lower(), problem.upper(), state,
-                settings.getEpsAbs(), settings.getEpsRel(), settings.getPolishIteration());
+                settings.getEpsAbs(), settings.getEpsRel(), settings.getPolishMax());
         stats.numericFactors += polished.numericFactors();
         stats.linearCorrections += polished.linearSolves();
         stats.factorFailures += polished.factorFailures();
@@ -553,8 +551,7 @@ public class SparseADMMQPSolver extends QPOptimizer {
 
         final ADMMQPSparseKKT kkt;
         try {
-            kkt = new ADMMQPSparseKKT(h, null, q, empty, empty, INITIAL_RHO, settings.getSigma(),
-                                      epsAbs, epsRel, settings.isGmresEnabled(), 0);
+            kkt = new ADMMQPSparseKKT(h, null, q, empty, empty, settings, 0);
         } catch (MathIllegalArgumentException ex) {
             status = TerminationStatus.FACTORIZATION_FAILED;
             stats.factorFailures = 1;
@@ -613,9 +610,6 @@ public class SparseADMMQPSolver extends QPOptimizer {
             settings.getMaxRhoIteration() != SparseADMMQPOption.DEFAULT_MAX_RHO_ITERATION ||
             settings.getEpsInfeasible() != SparseADMMQPOption.DEFAULT_EPS_INFEASIBLE) {
             throw invalid("Unsupported ADMM option");
-        }
-        if (!(settings.getSigma() > 0.0) || !Double.isFinite(settings.getSigma())) {
-            throw invalid("Invalid sigma");
         }
     }
 

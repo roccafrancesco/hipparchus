@@ -33,6 +33,8 @@ import org.hipparchus.optim.nonlinear.vector.constrained.SparseADMMQPSolver;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Tests sparse KKT solves and the effect of relative tolerances on convergence. */
@@ -50,6 +52,109 @@ class ADMMQPSparseKKTTest extends AbstractSparseADMMTest {
         }
         return solver.optimize(objective, new LinearBoundedConstraint(a, bound, bound),
                                options, new MaxIter(iterations));
+    }
+
+    /** The nearest double to 1/3 has residual 2^-54 for the scalar equation 3x = 1. */
+    @Test
+    void testRefinementThresholdAndStagnation() {
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(1, 1)
+                .add(0, 0, 2.0).build();
+        final RealVector q = new ArrayRealVector(1, -1.0);
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setSigma(1.0);
+        options.setEpsRel(0.0);
+        final double error = Math.scalb(1.0, -54);
+        for (final int attempts : new int[] {0, 1}) {
+            // At equality no solve is needed. Below it the trial rounds back to the same point.
+            options.setEpsAbs((attempts == 0 ? 10.0 : 5.0) * error);
+            final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+            final LagrangeSolution result = solve(solver, h, null, q, null, options, 1);
+            assertEquals(1.0 / 3.0, result.getX().getEntry(0), 0.0);
+            assertEquals(error, solver.getLinearResidual(), 0.0);
+            assertEquals(attempts, solver.getLinearCorrections());
+            assertEquals(0, solver.getAcceptedCorrections());
+            assertEquals(0, solver.getSecondCorrections());
+        }
+    }
+
+    /** A correction that increases the residual must leave the direct solution intact. */
+    @Test
+    void testRejectGrowingLinearResidual() {
+        final double ulp = Math.ulp(1.0);
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(2, 2)
+                .add(0, 0, 1.0).add(0, 1, 1.0).add(1, 0, 1.0).add(1, 1, 1.0 + 4.0 * ulp).build();
+        final RealVector q = new ArrayRealVector(new double[] {-1.0, 1.0});
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setSigma(1.5 * ulp);
+        options.setEpsRel(0.0);
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        options.setEpsAbs(10.0);
+        final RealVector direct = solve(solver, h, null, q, null, options, 1).getX();
+        final double error = solver.getLinearResidual();
+        assertEquals(0, solver.getLinearCorrections());
+
+        // The first trial increases the infinity norm from about 1/8 to 13/64.
+        options.setEpsAbs(TOLERANCE);
+        final RealVector retained = solve(solver, h, null, q, null, options, 1).getX();
+        assertEquals(1, solver.getLinearCorrections());
+        assertEquals(0, solver.getAcceptedCorrections());
+        assertEquals(error, solver.getLinearResidual(), 0.0);
+        assertArrayEquals(direct.toArray(), retained.toArray());
+    }
+
+    /** Exercise the correction limit with a nearly singular positive definite Hessian. */
+    @Test
+    void testRefinementLimitReusesFactors() {
+        final double ulp = Math.ulp(1.0);
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(2, 2)
+                .add(0, 0, 1.0).add(0, 1, 1.0).add(1, 0, 1.0).add(1, 1, 1.0 + 2.0 * ulp).build();
+        final RealVector q = new ArrayRealVector(new double[] {-1.0, 1.0});
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        // The shifted diagonal rounds up by a quarter ulp in the factored matrix.
+        options.setSigma(0.75 * ulp);
+        options.setEpsRel(0.0);
+        final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+        for (final int limit : new int[] {1, 3, 5, 10}) {
+            options.setRefineMax(limit);
+            solve(solver, h, null, q, null, options, 1);
+            assertEquals(limit, solver.getLinearCorrections());
+            assertEquals(limit, solver.getAcceptedCorrections());
+            assertEquals(0, solver.getSecondCorrections());
+            assertEquals(1, solver.getNumericFactors());
+            assertTrue(solver.getLinearResidual() > 0.1 * options.getEpsAbs());
+        }
+        options.setGmresEnabled(true);
+        options.setRefineMax(1);
+        solve(solver, h, null, q, null, options, 1);
+        assertEquals(1, solver.getLinearCorrections());
+        assertEquals(0, solver.getSecondCorrections());
+        options.setRefineIteration(false);
+        options.setRefineMax(10);
+        solve(solver, h, null, q, null, options, 1);
+        assertEquals(0, solver.getLinearCorrections());
+        assertEquals(0, solver.getSecondCorrections());
+        assertTrue(solver.getLinearResidual() > 0.1 * options.getEpsAbs());
+    }
+
+    /** The first step from zero solves (H + sigma I + rho A' A) x = -q. */
+    @Test
+    void testUniformInitialPenalty() {
+        final CompressedSparseColumnMatrix h = CompressedSparseColumnMatrix.builder(1, 1)
+                .add(0, 0, 2.0).build();
+        final CompressedSparseColumnMatrix a = CompressedSparseColumnMatrix.builder(2, 1)
+                .add(0, 0, 1.0).add(1, 0, 2.0).build();
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setUpdateRho(false);
+        options.setPolish(false);
+        for (final double rho : new double[] {0.1, 1.0}) {
+            options.setRho(rho);
+            final SparseADMMQPSolver solver = new SparseADMMQPSolver();
+            final LagrangeSolution sol = solve(solver, h, a, new ArrayRealVector(1, -4.0),
+                                                new ArrayRealVector(2), options, 1);
+            final double expected = 4.0 / (2.0 + options.getSigma() + 5.0 * rho);
+            assertEquals(expected, sol.getX().getEntry(0), 4.0 * Math.ulp(expected));
+            assertEquals(0, solver.getPenaltyUpdates());
+        }
     }
 
     /** Check that both public optimization paths forward the relative tolerance to the KKT solver. */

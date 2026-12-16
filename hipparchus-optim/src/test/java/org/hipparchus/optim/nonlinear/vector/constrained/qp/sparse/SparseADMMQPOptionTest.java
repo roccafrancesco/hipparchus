@@ -39,7 +39,14 @@ class SparseADMMQPOptionTest {
         assertEquals(SparseADMMQPOption.DEFAULT_EPS_ABS, options.getEpsAbs(), 0.0);
         assertEquals(SparseADMMQPOption.DEFAULT_EPS_REL, options.getEpsRel(), 0.0);
         assertFalse(options.isScaling());
+        assertFalse(options.isGmresEnabled());
         assertTrue(options.isPolishing());
+        assertTrue(options.isRefineIteration());
+        assertEquals(10, options.getRefineMax());
+        assertTrue(options.isPolish());
+        assertEquals(3, options.getPolishMax());
+        assertEquals(1.0e-6, options.getSigma(), 0.0);
+        assertEquals(0.1, options.getRho(), 0.0);
     }
 
     @Test
@@ -58,12 +65,51 @@ class SparseADMMQPOptionTest {
     @Test
     void testSupportedSettings() {
         final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setGmresEnabled(true);
+        assertTrue(options.isGmresEnabled());
         options.setGmresEnabled(false);
         options.setHotStart(true);
         options.setPolishing(false);
         assertFalse(options.isGmresEnabled());
         assertTrue(options.isHotStart());
         assertFalse(options.isPolishing());
+    }
+
+    @Test
+    void testIndependentCorrectionSettings() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        options.setRefineMax(5);
+        options.setRefineIteration(false);
+        assertFalse(options.isRefineIteration());
+        assertEquals(5, options.getRefineMax());
+        assertTrue(options.isPolishing());
+        options.setPolish(false);
+        options.setRefineIteration(true);
+        assertFalse(options.isPolishing());
+        options.setPolishMax(2);
+        assertEquals(2, options.getPolishIteration());
+        options.setPolishing(true);
+        options.setPolishingIteration(4);
+        assertTrue(options.isPolish());
+        assertEquals(4, options.getPolishMax());
+        assertEquals(5, options.getRefineMax());
+        options.setRho(1.0);
+        assertEquals(1.0, options.getRho(), 0.0);
+        assertEquals(500.0, options.getRhoUpdateFactor(), 0.0);
+    }
+
+    @Test
+    void testInvalidCorrectionSettings() {
+        final SparseADMMQPOption options = new SparseADMMQPOption();
+        for (final int count : new int[] {0, -1}) {
+            assertThrows(MathIllegalArgumentException.class, () -> options.setRefineMax(count));
+            assertThrows(MathIllegalArgumentException.class, () -> options.setPolishMax(count));
+        }
+        for (final double value : new double[] {0.0, -1.0, Double.NaN, Double.POSITIVE_INFINITY}) {
+            assertThrows(MathIllegalArgumentException.class, () -> options.setRho(value));
+            assertThrows(MathIllegalArgumentException.class, () -> options.setSigma(value));
+        }
+        assertThrows(MathIllegalArgumentException.class, () -> options.setRho(Double.MIN_VALUE));
     }
 
     @Test

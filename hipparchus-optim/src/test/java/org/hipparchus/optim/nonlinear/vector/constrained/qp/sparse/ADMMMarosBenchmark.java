@@ -116,7 +116,8 @@ final class ADMMMarosBenchmark {
         final String[] labels = HEADER.split(",");
         int failed = 0;
         try (BufferedWriter writer = Files.newBufferedWriter(report)) {
-            writer.write(HEADER.replace(',', ';') + ";wall_seconds;timeout_seconds;rho_update_factor");
+            writer.write(HEADER.replace(',', ';') + ";wall_seconds;timeout_seconds;rho_update_factor;" +
+                         "refine_iteration;refine_max;polish;polish_max;sigma;rho;update_rho");
             writer.newLine();
             for (Map.Entry<String, Path> entry : files.entrySet()) {
                 final String name = entry.getKey();
@@ -133,7 +134,10 @@ final class ADMMMarosBenchmark {
                 if (!"PASS".equals(result)) {
                     ++failed;
                 }
-                writer.write(row.replace(',', ';') + ";" + wall + ";" + TIMEOUT + ";" + option.getRhoUpdateFactor());
+                writer.write(row.replace(',', ';') + ";" + wall + ";" + TIMEOUT + ";" + option.getRhoUpdateFactor() +
+                             ";" + option.isRefineIteration() + ";" + option.getRefineMax() +
+                             ";" + option.isPolish() + ";" + option.getPolishMax() +
+                             ";" + option.getSigma() + ";" + option.getRho() + ";" + option.updateRho());
                 writer.newLine();
                 writer.flush();
                 if (verbose) {
@@ -171,7 +175,11 @@ final class ADMMMarosBenchmark {
         final String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
         final Process process = new ProcessBuilder(java, "-cp", cp, ADMMMarosBenchmark.class.getName(),
                 file.toAbsolutePath().toString(), Double.toString(option.getEpsAbs()), Double.toString(option.getEpsRel()),
-                Double.toString(option.getRhoUpdateFactor()))
+                Double.toString(option.getRhoUpdateFactor()), Boolean.toString(option.isGmresEnabled()),
+                Boolean.toString(option.isRefineIteration()), Integer.toString(option.getRefineMax()),
+                Boolean.toString(option.isPolish()), Integer.toString(option.getPolishMax()),
+                Double.toString(option.getSigma()), Double.toString(option.getRho()),
+                Boolean.toString(option.updateRho()))
                 .redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             if (!process.waitFor(TIMEOUT, TimeUnit.SECONDS)) {
@@ -197,24 +205,38 @@ final class ADMMMarosBenchmark {
     }
 
     /** Solve one problem in an isolated JVM.
-     * @param args QPS path, absolute and relative tolerances, and penalty update factor
+     * @param args QPS path, absolute and relative tolerances, penalty update factor
+     * and optional GMRES, refinement, polishing, regularization and penalty settings
      * @throws IOException if the input cannot be read
      */
     public static void main(final String[] args) throws IOException {
-        if (args.length != 4) {
-            throw new IllegalArgumentException("Expected <file> <epsAbs> <epsRel> <rhoUpdateFactor>");
+        if (args.length != 4 && args.length != 5 && args.length != 12) {
+            throw new IllegalArgumentException("Expected <file> <epsAbs> <epsRel> <rhoUpdateFactor> " +
+                    "[gmres [refineIteration refineMax polish polishMax sigma rho updateRho]]");
         }
         final SparseADMMQPOption option = new SparseADMMQPOption();
         option.setEpsAbs(Double.parseDouble(args[1]));
         option.setEpsRel(Double.parseDouble(args[2]));
         option.setRhoUpdateFactor(Double.parseDouble(args[3]));
+        if (args.length >= 5) {
+            option.setGmresEnabled(Boolean.parseBoolean(args[4]));
+        }
+        if (args.length == 12) {
+            option.setRefineIteration(Boolean.parseBoolean(args[5]));
+            option.setRefineMax(Integer.parseInt(args[6]));
+            option.setPolish(Boolean.parseBoolean(args[7]));
+            option.setPolishingIteration(Integer.parseInt(args[8]));
+            option.setSigma(Double.parseDouble(args[9]));
+            option.setRho(Double.parseDouble(args[10]));
+            option.setUpdateRho(Boolean.parseBoolean(args[11]));
+        }
         System.out.println(solve(Path.of(args[0]), option));
     }
 
     /** Solve one problem and evaluate its residuals in extended precision. */
     private static String solve(final Path path, final SparseADMMQPOption opt) throws IOException {
         final int budget = 50000;
-        final boolean gmres = true;
+        final boolean gmres = opt.isGmresEnabled();
         final MarosMeszarosSparseProblemLoader.SparseProblem problem =
                 new MarosMeszarosSparseProblemLoader().loadSparseProblem(path);
         final CompressedSparseColumnMatrix h = problem.h();
@@ -227,7 +249,6 @@ final class ADMMMarosBenchmark {
         final double constant = problem.constant();
         final double expected = problem.expected();
         final double objectiveTolerance = problem.objectiveTolerance();
-        opt.setGmresEnabled(gmres);
         final double epsAbs = opt.getEpsAbs();
         final double epsRel = opt.getEpsRel();
         final SparseADMMQPSolver solver = new SparseADMMQPSolver();
